@@ -63,8 +63,8 @@ Measured 2026-11-28. Held-out WER is on VoxCeleb2 speakers that nothing here tra
 - **Dropping layers costs accuracy and saves little.** After a full 2,400-hour stage 2, 12 of the 18 layers score 43.5% where all 18 score 34.5%, and 9 score 51.4%. A layer is 17M parameters but about 3% of the compute.
 - **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. On the GPU the front end is 63% of the encoder side.
 - **8-bit weights are required in a browser.** They run faster than floats (444 ms against 711 ms per second of video on one thread) and need 0.7 GB of memory where floats need 4 GB.
-- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.44 s on one CPU thread of this desktop and 0.18 s on four ([measured in Chrome](#export-for-the-browser)). A recent phone's cores are about one to three times slower, by published benchmarks.
-- **Not measured yet: a real phone**, where memory is the open question. [The phone test](#phone-test) measures it.
+- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.44 s on one CPU thread of this desktop and 0.18 s on four ([measured in Chrome](#export-for-the-browser)).
+- **On a real phone it fits and is just faster than real time:** 0.86 s per second of video on four threads of an Android phone ([the phone test](#phone-test)). That leaves no room for face tracking beside it, so speed on the phone is the next thing to improve.
 
 ## Extract features
 
@@ -196,7 +196,16 @@ systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PW
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model, reads four seconds of made-up video with up to four CPU threads, says whether that was faster than real time, and posts its numbers back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` limits the threads, and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
+
+Measured 2026-11-28, the phone model, four CPU threads:
+
+| Device | Per second of video | Loading the model |
+| --- | --- | --- |
+| An Android phone: Chrome 158, 8 cores, 8 GB of memory or more | 863 ms | 13 s |
+| This desktop: Chrome 154 | 182 ms | 0.8 s |
+
+The phone ran it without running out of memory and is 4.7 times slower than the desktop. That run was before the page tried other thread counts. Not measured: an iPhone.
 
 To check the page without a phone, run headless Chrome as its own unit and read the result file:
 
