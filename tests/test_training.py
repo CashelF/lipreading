@@ -426,21 +426,27 @@ def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
     torch.manual_seed(0)
     model = LipReader(words.size, **TINY, resolution=64).eval()
     sizes = export(model, tmp_path)
-    assert sizes['encoder-int8.ort'] < 0.5 * sizes['encoder.onnx']
+    assert sizes['encoder-int8.ort'] < 0.5 * sizes['encoder.onnx'] and sizes['frontend-int8.ort'] < 0.5 * sizes['frontend.onnx']
     # 47 frames, 2 beams and 7 tokens: none of them what the export's example used.
     video, tokens = torch.randn(1, 47, 64, 64), torch.randint(1, words.size, (2, 7))
     with torch.no_grad():
-        states, _, padding, _ = model.encode(model.front(video), torch.tensor([47]))
+        features = model.front(video)
+        states, _, padding, _ = model.encode(features, torch.tensor([47]))
         ctc = model.ctc(states).log_softmax(-1)
         scores = model.decode_step(tokens, states.expand(2, -1, -1), padding.expand(2, -1))[:, -1].log_softmax(-1)
-    got_states, got_ctc = session(tmp_path / 'encoder.onnx', 1).run(None, {'video': video.numpy()})
+    run = lambda name, feeds: session(tmp_path / name, 1).run(None, feeds)
+    got_features = run('frontend.onnx', {'video': video.numpy()})[0]
+    assert np.allclose(got_features, features.numpy(), atol=2e-3)
+    got_states, got_ctc = run('encoder.onnx', {'features': got_features})
     assert np.allclose(got_states, states.numpy(), atol=2e-3) and np.allclose(got_ctc, ctc.numpy(), atol=2e-3)
     feeds = {'states': states.expand(2, -1, -1).numpy(), 'tokens': tokens.numpy()}
-    assert np.allclose(session(tmp_path / 'decoder.onnx', 1).run(None, feeds)[0], scores.numpy(), atol=2e-3)
-    # 8-bit weights give nearly the same states, not the same.
-    small = torch.from_numpy(session(tmp_path / 'encoder-int8.ort', 1).run(None, {'video': video.numpy()})[0])
-    assert float(torch.nn.functional.cosine_similarity(small, states, dim=-1).mean()) > 0.95
-    assert not np.allclose(small.numpy(), states.numpy(), atol=1e-6)
+    assert np.allclose(run('decoder.onnx', feeds)[0], scores.numpy(), atol=2e-3)
+    # 8-bit weights give nearly the same features and states, not the same.
+    close = lambda a, b: float(torch.nn.functional.cosine_similarity(torch.from_numpy(a), b, dim=-1).mean())
+    small_features = run('frontend-int8.ort', {'video': video.numpy()})[0]
+    small_states = run('encoder-int8.ort', {'features': small_features})[0]
+    assert close(small_features, features) > 0.95 and close(small_states, states) > 0.95
+    assert not np.allclose(small_states, states.numpy(), atol=1e-6)
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():

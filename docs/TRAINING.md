@@ -169,14 +169,15 @@ PYTHONPATH=data/train/onnx-tools .venv-model/bin/python training/export.py \
 
 The export packages live in a folder of their own: the app runs from the model environment, and nothing is added to its pinned packages.
 
-- **`encoder-int8.ort`** (364 MB for the 355M model): video at the front end's frame size to the text side's states and CTC scores. Every product with a stored weight matrix runs in 8-bit integers (ONNX Runtime's dynamic quantization of `MatMul`); convolutions and attention's products of two activations stay in floats.
+- **`frontend-int8.ort`** (19 MB) and **`encoder-int8.ort`** (344 MB): what a phone's CPU runs. The first turns video at the front end's frame size into one feature vector per frame; the second turns those into the text side's states and CTC scores. Every product with a stored weight matrix runs in 8-bit integers (ONNX Runtime's dynamic quantization of `MatMul`); convolutions and attention's products of two activations stay in floats.
+- **`frontend.onnx`** (57 MB): the front end in floats, for a browser GPU (WebGPU). It is over half of the CPU's work and all convolutions, so it is the part worth moving.
 - **`decoder.onnx`** (28 MB): states and the tokens so far to the next token's scores.
-- **`encoder.onnx`** (1.4 GB): the float reference the 8-bit file is checked against. Not for a phone.
-- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graph and the 8-bit graph. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.4%.
-- **Loading it:** the 8-bit file is already optimized and in ONNX Runtime's own format, so the browser can use its weights in place. Create the session with `graphOptimizationLevel: 'disabled'` and the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'`, as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
+- **`encoder.onnx`** (1.3 GB): the float reference the 8-bit encoder is checked against. Not for a phone.
+- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.4%.
+- **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so the browser can use their weights in place. Create each session with `graphOptimizationLevel: 'disabled'` and the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'`, as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
 - **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
 
-Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the 355M model with the 64×64 front end and 8-bit weights, encoder and greedy decoder together:
+Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the 355M model with the 64×64 front end and 8-bit weights, front end, encoder and greedy decoder together (on four threads the front end is 117 ms of it):
 
 | CPU threads | Per second of video |
 | --- | --- |
@@ -189,14 +190,14 @@ In floats the same model takes 711 ms on one thread and 4 GB of memory, so the 8
 ## Phone test
 
 ```bash
-mkdir -p data/train/ort-web && (cd data/train/ort-web && for file in ort.wasm.min.js ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm; do
+mkdir -p data/train/ort-web && (cd data/train/ort-web && for file in ort.webgpu.min.js ort-wasm-simd-threaded.jsep.mjs ort-wasm-simd-threaded.jsep.wasm; do
   curl -sSO "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/$file"; done)
 systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PWD" \
   python3 training/phone_test/server.py --model data/train/exports/flare-18-res64 --runtime data/train/ort-web
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. Last, if the browser offers a real GPU, it times the float front end there. It says whether the best combination was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
 
 Measured 2026-11-28, the phone model, four CPU threads:
 
@@ -205,7 +206,9 @@ Measured 2026-11-28, the phone model, four CPU threads:
 | An Android phone: Chrome 158, 8 cores, 8 GB of memory or more | 863 ms | 13 s |
 | This desktop: Chrome 154 | 182 ms | 0.8 s |
 
-The phone ran it without running out of memory and is 4.7 times slower than the desktop. That run was before the page tried other thread counts. Not measured: an iPhone.
+The phone ran it without running out of memory and is 4.7 times slower than the desktop. That run was before the page tried other thread counts or the GPU. Not measured: an iPhone.
+
+The GPU step has only been checked for correctness here: headless Chrome on this machine offers a software stand-in for a GPU, on which the front end gives the same features as on the CPU and takes 9.7 s per second of video. The page skips such stand-ins.
 
 To check the page without a phone, run headless Chrome as its own unit and read the result file:
 

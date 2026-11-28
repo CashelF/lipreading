@@ -24,13 +24,13 @@ th { color: var(--ink2); font-weight: 500; }
 <body>
 <main>
   <h1>Lipreader speed test</h1>
-  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it times the model with 4, 2 and 8 CPU threads, reloading itself in between: about three minutes. Keep the screen on and leave this tab in front.</p>
+  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it times the model with 4, 2 and 8 CPU threads, reloading itself in between, and last tries part of it on the GPU: about three minutes. Keep the screen on and leave this tab in front.</p>
   <button id="go">Start</button>
   <p id="status"></p>
   <p id="verdict"></p>
   <table id="numbers" hidden><tr><th>Step</th><th>Result</th></tr></table>
 </main>
-<script src="ort/ort.wasm.min.js"></script>
+<script src="ort/ort.webgpu.min.js"></script>
 <script>
 const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
 const say = (text) => { document.getElementById('status').textContent = text; report({ progress: text }); };
@@ -42,6 +42,7 @@ const row = (label, value) => {
   document.getElementById('numbers').append(tr);
 };
 const median = (values) => values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)];
+const plural = (count) => `${count} CPU thread${count > 1 ? 's' : ''}`;
 
 async function download(file, label) {
   // Kept in the browser's cache storage under the file's date and size, so a later run or thread count does not download again.
@@ -72,6 +73,23 @@ async function download(file, label) {
   return { bytes, kept: false };
 }
 
+// The 8-bit files are already optimized and in the runtime's own format, so their weights are used in place, not copied.
+const inPlace = { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled',
+  extra: { session: { use_ort_model_bytes_directly: '1', use_ort_model_bytes_for_initializers: '1' } } };
+
+async function timed(session, feeds, output, seconds) {
+  let result = await session.run(feeds);
+  await result[output].getData();   // On the GPU the work is only done once the result is read back.
+  const times = [];
+  for (let i = 0; i < 3; i += 1) {
+    const start = performance.now();
+    result = await session.run(feeds);
+    await result[output].getData();
+    times.push((performance.now() - start) / seconds);
+  }
+  return [Math.round(median(times)), result];
+}
+
 // One thread count per page load, because the runtime fixes it when it starts. ?threads=N runs just that one.
 const query = new URLSearchParams(location.search);
 const cores = navigator.hardwareConcurrency || 1;
@@ -89,26 +107,23 @@ async function main() {
   ort.env.wasm.numThreads = threads;
   const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads };
   const done = turn ? earlier() : [];
-  for (const one of done) row(`${one.threads} CPU thread${one.threads > 1 ? 's' : ''}`, `${one.total} ms per second of video`);
-  const options = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
+  for (const one of done) row(plural(one.threads), `${one.total} ms per second of video`);
   document.getElementById('numbers').hidden = false;
   try {
     const size = (await (await fetch('model/export.json')).json()).resolution;
     let start = performance.now();
     const model = await download('model/encoder-int8.ort', 'the model');
-    let encoderBytes = model.bytes;
-    const decoderBytes = (await download('model/decoder.onnx', 'the decoder')).bytes;
+    const files = [(await download('model/frontend-int8.ort', 'the front end')).bytes, model.bytes, (await download('model/decoder.onnx', 'the decoder')).bytes];
     result.download_s = +((performance.now() - start) / 1000).toFixed(1);
-    result.megabytes = Math.round((encoderBytes.length + decoderBytes.length) / 1e6);
+    result.megabytes = Math.round(files.reduce((sum, bytes) => sum + bytes.length, 0) / 1e6);
     result.kept_from_earlier = model.kept;
     if (!turn) row(model.kept ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
     say('Loading the model…');
     start = performance.now();
-    // The file is already optimized and in the runtime's own format, so its weights are used in place, not copied.
-    const encoder = await ort.InferenceSession.create(encoderBytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled',
-      extra: { session: { use_ort_model_bytes_directly: '1', use_ort_model_bytes_for_initializers: '1' } } });
-    encoderBytes = null;   // The runtime has its own copy now.
-    const decoder = await ort.InferenceSession.create(decoderBytes, options);
+    const frontend = await ort.InferenceSession.create(files[0], inPlace);
+    const encoder = await ort.InferenceSession.create(files[1], inPlace);
+    const decoder = await ort.InferenceSession.create(files[2], { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    files.length = 0;   // The runtime has its own copies now.
     result.load_s = +((performance.now() - start) / 1000).toFixed(1);
     if (!turn) row('Load', `${result.load_s} s`);
     say('Reading 4 seconds of video, four times…');
@@ -116,34 +131,52 @@ async function main() {
     const video = new Float32Array(frames * size * size);
     for (let i = 0; i < video.length; i += 1) video[i] = Math.random() * 2 - 1;
     const feeds = { video: new ort.Tensor('float32', video, [1, frames, size, size]) };
-    let outputs = await encoder.run(feeds);
-    const times = [];
-    for (let i = 0; i < 3; i += 1) { start = performance.now(); outputs = await encoder.run(feeds); times.push((performance.now() - start) / seconds); }
-    result.encoder_ms_per_video_second = Math.round(median(times));
+    let seen, read;
+    [result.frontend_ms_per_video_second, seen] = await timed(frontend, feeds, 'features', seconds);
+    [result.encoder_ms_per_video_second, read] = await timed(encoder, { features: seen.features }, 'states', seconds);
     say('Writing the words…');
     // One decoder call per word piece, each with every piece so far; speech is about 3 pieces a second.
     start = performance.now();
     for (let step = 1; step <= seconds * 3; step += 1) {
       const tokens = new ort.Tensor('int64', BigInt64Array.from({ length: step }, () => 5n), [1, step]);
-      await decoder.run({ states: outputs.states, tokens });
+      await decoder.run({ states: read.states, tokens });
     }
     result.decoder_ms_per_video_second = Math.round((performance.now() - start) / seconds);
-    result.total_ms_per_video_second = result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
+    const afterFrontend = result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
+    result.total_ms_per_video_second = result.frontend_ms_per_video_second + afterFrontend;
     if (performance.memory) result.js_heap_mb = Math.round(performance.memory.usedJSHeapSize / 1e6);
-    row(`${threads} CPU thread${threads > 1 ? 's' : ''}`, `${result.total_ms_per_video_second} ms per second of video`);
-    done.push({ threads, total: result.total_ms_per_video_second });
+    row(plural(threads), `${result.total_ms_per_video_second} ms per second of video`);
+    done.push({ threads, total: result.total_ms_per_video_second, afterFrontend });
     try { sessionStorage.setItem('turns', JSON.stringify(done)); } catch (error) { /* The table then shows this turn only. */ }
-    const best = done.reduce((a, b) => (b.total < a.total ? b : a));
-    const verdict = document.getElementById('verdict');
-    verdict.textContent = best.total < 1000 ? `Fast enough with ${best.threads} threads: ${(1000 / best.total).toFixed(1)} times faster than real time.`
-      : `Too slow: ${(best.total / 1000).toFixed(1)} seconds of work per second of video at best.`;
-    verdict.className = best.total < 1000 ? 'ok' : 'no';
     if (turn + 1 < plan.length) {
       await report(result);
-      say(`Next: ${plan[turn + 1]} threads…`);
+      say(`Next: ${plural(plan[turn + 1])}…`);
       location.replace(`?auto&turn=${turn + 1}`);
       return;
     }
+    let best = done.reduce((a, b) => (b.total < a.total ? b : a));
+    let how = `with ${plural(best.threads)}`;
+    // Last, the front end on this device's GPU, if the browser offers one that is not a software stand-in.
+    const adapter = navigator.gpu ? await navigator.gpu.requestAdapter().catch(() => null) : null;
+    const standIn = adapter && (adapter.isFallbackAdapter || (adapter.info && adapter.info.isFallbackAdapter));
+    if (adapter && !standIn) {
+      try {
+        say('Trying the front end on the GPU…');
+        result.gpu = adapter.info ? `${adapter.info.vendor} ${adapter.info.architecture}`.trim() : 'yes';
+        const onGpu = await ort.InferenceSession.create((await download('model/frontend.onnx', 'the GPU front end')).bytes,
+          { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' });
+        [result.gpu_frontend_ms_per_video_second] = await timed(onGpu, feeds, 'features', seconds);
+        row('Front end on the GPU', `${result.gpu_frontend_ms_per_video_second} ms, on the CPU ${result.frontend_ms_per_video_second} ms`);
+        const rest = done.reduce((a, b) => (b.afterFrontend < a.afterFrontend ? b : a));
+        result.gpu_total_ms_per_video_second = result.gpu_frontend_ms_per_video_second + rest.afterFrontend;
+        row(`GPU front end, the rest on ${plural(rest.threads)}`, `${result.gpu_total_ms_per_video_second} ms per second of video`);
+        if (result.gpu_total_ms_per_video_second < best.total) { best = { total: result.gpu_total_ms_per_video_second }; how = 'with the front end on the GPU'; }
+      } catch (error) { result.gpu_error = String(error).slice(0, 300); }
+    } else result.gpu = adapter ? 'software only' : 'none';
+    const verdict = document.getElementById('verdict');
+    verdict.textContent = best.total < 1000 ? `Fast enough ${how}: ${(1000 / best.total).toFixed(1)} times faster than real time.`
+      : `Too slow: ${(best.total / 1000).toFixed(1)} seconds of work per second of video at best.`;
+    verdict.className = best.total < 1000 ? 'ok' : 'no';
     say('Done. The numbers were sent back automatically.');
   } catch (error) {
     result.error = String(error).slice(0, 300);
@@ -153,7 +186,8 @@ async function main() {
   button.disabled = false;
 }
 fetch('model/export.json').then((response) => response.json()).then((made) => {
-  document.getElementById('size').textContent = `about ${Math.round(made.megabytes['encoder-int8.ort'] + made.megabytes['decoder.onnx'])}`;
+  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'decoder.onnx', 'frontend.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
+  document.getElementById('size').textContent = `about ${Math.round(megabytes)}`;
 }).catch(() => null);
 document.getElementById('go').onclick = main;
 if (query.has('auto')) main();

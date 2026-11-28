@@ -15,7 +15,7 @@ def served(tmp_path):
     model.mkdir()
     runtime.mkdir()
     (model / 'export.json').write_text('{"resolution": 64}')
-    (runtime / 'ort.wasm.min.js').write_text('// runtime')
+    (runtime / 'ort.webgpu.min.js').write_text('// runtime')
     (tmp_path / 'secret.txt').write_text('not served')
     server = ThreadingHTTPServer(('127.0.0.1', 0), handler(model, runtime))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -31,7 +31,7 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
     assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'
     assert json.load(urllib.request.urlopen(address + '/model/export.json')) == {'resolution': 64}
-    assert urllib.request.urlopen(address + '/ort/ort.wasm.min.js').read() == b'// runtime'
+    assert urllib.request.urlopen(address + '/ort/ort.webgpu.min.js').read() == b'// runtime'
 
 
 @pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/model/', '/other/export.json'])
