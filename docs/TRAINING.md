@@ -39,30 +39,31 @@ The steps, each a script in `training/`:
 1. **Extract features** (`extract_features.py`): FLARE runs once over every clip.
 2. **Stage 1** (`train.py`): the text side learns to read FLARE's whole encoder, which stays frozen. Training reads the encoder's stored output, so no FLARE layer runs.
 3. **A cheaper front end** (`train_frontend.py`): the front end learns to work from 64×64 frames instead of 88×88.
-4. **Stage 2** (`train.py --init`, optional): everything behind the front end is trained together, starting from stage 1, to give what FLARE's whole encoder gave while still reading text. With `--keep-layers` it does so with fewer encoder layers.
+4. **Stage 2** (`train.py --init`, optional): everything behind the front end is trained together, starting from stage 1, to give what FLARE's whole encoder gave while still reading text. With `--keep-layers` it does so with fewer encoder layers. It has not paid off yet ([results](#results-so-far)), so the phone model below skips it.
 5. **Export** (`export.py`): the files a browser runs, with 8-bit weights, and their word error rate.
 6. **Phone test** (`phone_test/`): a page that times the exported model in a phone's browser.
 
-**What did not work** (2026-11-27 and 28; logs in `data/train/archive/`): training on text alone, with or without audio targets (dev WER never under 100% in 2,800 video-hours); a small encoder trained from scratch to copy FLARE's output (40M model, best dev WER 74%); FLARE's first six layers frozen with a Conformer above them (146M, best 67%); six layers picked evenly from the 18 and trained from FLARE's weights; a per-layer target for each kept layer in stage 2 (no better than the final output alone). The two from-scratch encoder runs also collapsed after about 88,000 steps at a learning rate of 4e-4 or more: their losses jumped back to the untrained level.
+**What did not work** (2026-11-27 and 28; logs in `data/train/archive/`): training on text alone, with or without audio targets (dev WER never under 100% in 2,800 video-hours); a small encoder trained from scratch to copy FLARE's output (40M model, best dev WER 74%); FLARE's first six layers frozen with a Conformer above them (146M, best 67%); six layers picked evenly from the 18 and trained from FLARE's weights; a per-layer target for each kept layer in stage 2 (no better than the final output alone); training all 18 layers in stage 2 (30.1% and 30.4% dev WER after 472 and 945 video-hours, against stage 1's 28.8%); re-ranking the model's 20 best candidate sentences with a small language model (SmolLM2 135M and 360M, GPT-2, DistilGPT-2: 28.6–28.9% on 600 held-out clips against 28.8% without, because the right sentence is rarely among the candidates). The two from-scratch encoder runs also collapsed after about 88,000 steps at a learning rate of 4e-4 or more: their losses jumped back to the untrained level.
 
 ## Results so far
 
-Measured 2026-11-28 unless noted. Dev WER is greedy decoding from saved features on the dev shards of both sources (FLARE trained on those clips). Held-out WER is on VoxCeleb2 speakers that nothing here trained on (`vox2-test-000000`), from raw video with beam 5.
+Measured 2026-11-28. Held-out WER is on VoxCeleb2 speakers that nothing here trained on (`vox2-test-000000`), from raw video with beam 5 (beam 10 scores the same). Every model read the same clips: the first 600, or the 159 shortest of those, which are harder. Dev WER is greedy decoding from saved features on the dev shards of both sources (FLARE trained on those clips).
 
-| Model | Parameters | Training | Dev WER | Held-out WER |
+| Model | Size | Held-out WER, 600 clips | Held-out WER, 159 shortest | Dev WER |
 | --- | --- | --- | --- | --- |
-| FLARE with its 7B LLM, lip stream only | 342M + 7B | — | not measured on this dev set | 31% (26–38%, 60 clips) |
-| Stage 1: FLARE's whole encoder + text side | 355M (354 MB at 8 bits) | 10,800 video-hours, 3 hours | 28.8% | 34.5% (31–39%, 159 clips) |
-| Stage 1 with the [64×64 front end](#a-cheaper-front-end) | 355M | front end: 400 more video-hours | not measured | 38.3% (34–43%, 159 clips) |
-| The same, [exported for the browser](#export-for-the-browser) with 8-bit weights | 355M (391 MB) | — | not measured | 38.3% (35–42%, 159 clips) |
-| Stage 2, 12 layers kept (0 1 5 6 7 9 11 12 13 14 15 17) | 250M | 1,417 video-hours so far | 40.6% | not measured |
-| Stage 2, 9 layers kept (0 6 7 9 11 12 13 15 17) | 198M | 2,416 video-hours | 47.9% | not measured |
+| FLARE with its 7B LLM, lip stream only, beam 30 | 7.6B parameters | 23.7% (22–26%) | 29.5% (25–34%) | — |
+| Stage 1: FLARE's whole encoder + text side | 355M | 28.9% (27–31%) | 34.5% (31–39%) | 28.8% |
+| **The phone model:** stage 1 with the [64×64 front end](#a-cheaper-front-end), [exported](#export-for-the-browser) with 8-bit weights | 355M, 391 MB to download | 30.4% (29–32%) | — | — |
+| The same in 32-bit floats | 355M, 1.4 GB | 29.9% (28–32%) | 36.0% (32–40%) | — |
+| Stage 2, 12 layers kept (0 1 5 6 7 9 11 12 13 14 15 17) | 250M | — | 43.5% (40–48%) | 38.6% |
+| Stage 2, 9 layers kept (0 6 7 9 11 12 13 15 17) | 198M | — | 51.4% (47–56%) | 47.9% |
 
-- **The language model is not needed.** A 26M-parameter text side on FLARE's encoder is within a few points of FLARE with its LLM on held-out speakers, in a model about 20 times smaller.
-- **Dropping layers costs accuracy and saves little.** Skipping any one of layers 1–9 costs 1–3 dev WER points before retraining, but the losses add up: a third of the layers gone is about 12 points worse after 945 video-hours of stage 2, and still improving only slowly. Each layer is 17M parameters but little compute.
-- **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. Dropping six layers saves about a tenth of the compute. On the GPU the front end is 63% of the encoder side.
-- **8-bit weights are required in a browser and cost nothing.** The exported 8-bit model scores 38.3% where the float one scores 38.1%, runs faster, and needs 0.7 GB of memory where the float one needs 4 GB.
-- **It runs in a browser faster than real time.** The 355M model with the 64×64 front end reads a second of video in 0.45 s on one CPU thread of this desktop and 0.20 s on four ([measured in Chrome](#export-for-the-browser)). A recent phone's cores are one to three times slower than these.
+- **Taking out the language model costs about 5 points.** 28.9% against 23.7% on the same 600 clips is 22% more errors, in a model 20 times smaller. The FLARE paper reports the same relative gap between its own small decoder and the LLM (15.9% against 13.2% on LRS3).
+- **The 64×64 front end costs 1 point and 8-bit weights half a point**, so the phone model is 6.7 points behind FLARE.
+- **Dropping layers costs accuracy and saves little.** After a full 2,400-hour stage 2, 12 of the 18 layers score 43.5% where all 18 score 34.5%, and 9 score 51.4%. A layer is 17M parameters but about 3% of the compute.
+- **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. On the GPU the front end is 63% of the encoder side.
+- **8-bit weights are required in a browser.** They run faster than floats (444 ms against 711 ms per second of video on one thread) and need 0.7 GB of memory where floats need 4 GB.
+- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.44 s on one CPU thread of this desktop and 0.18 s on four ([measured in Chrome](#export-for-the-browser)). A recent phone's cores are about one to three times slower, by published benchmarks.
 - **Not measured yet: a real phone**, where memory is the open question. [The phone test](#phone-test) measures it.
 
 ## Extract features
@@ -116,25 +117,26 @@ systemctl --user stop lipreading-pilot-train    # saves a checkpoint; start agai
 The front end is most of the model's compute: on this GPU 1.7 ms per second of video, against 0.8 ms for all 18 FLARE layers and 0.2 ms for the Conformer. Its cost falls with the square of the frame size, so `training/train_frontend.py` teaches it to work from smaller frames:
 
 ```bash
-.venv-model/bin/python training/train_frontend.py --resolution 64 --hours 400 \
-  --clips "data/train/lips/avyt-talking-*.tar" --features data/train/features \
-  --dev data/train/lips/avyt-talking-000000.tar --vocabulary data/train/vocabulary/unigram1000.model \
-  --output data/train/frontends/res64
+.venv-model/bin/python training/train_frontend.py --resolution 64 --hours 600 --features data/train/features \
+  --clips "data/train/lips/avyt-talking-*.tar" "data/train/avyt/vox2/vox2-dev-*.tar" \
+  --dev data/train/lips/avyt-talking-000000.tar data/train/avyt/vox2/vox2-dev-000000.tar \
+  --vocabulary data/train/vocabulary/unigram1000.model --output data/train/frontends/res64
 ```
 
-It starts from FLARE's front-end weights and learns, from video resized to the given size, to reproduce what `extract_features.py` saved at full resolution: the front end's own features and, through FLARE's frozen encoder, the encoder's output. `evaluate.py --frontend data/train/frontends/res64/frontend.pt` scores any trained checkpoint with it swapped in.
+It starts from FLARE's front-end weights and learns, from video resized to the given size, to reproduce what `extract_features.py` saved at full resolution: the front end's own features and, through FLARE's frozen encoder, the encoder's output. `evaluate.py --frontend data/train/frontends/res64/frontend.pt` scores any trained checkpoint with it swapped in. 600 video-hours take about two and a half hours on a shared GPU; a rerun starts over.
 
-Measured 2026-11-27 with the whole-FLARE-encoder checkpoint trained on AVYT only, and nothing but the front end changed. The 64×64 front end was trained for 400 video-hours on AVYT clips against the front-end features alone, before the encoder-output target was added (dev cosine to FLARE's features 0.965), and costs 2.25 times less.
+Measured 2026-11-28 behind the stage-1 checkpoint, with nothing but the front end changed. Held-out WER is on the 159 shortest clips, beam 5.
 
-| Front end | Dev WER (323 clips, greedy) | Held-out WER (159 clips, beam 5) |
+| Front end | Trained on | Held-out WER |
 | --- | --- | --- |
-| FLARE's, 88×88 | 24.5% | 35.5% (32–39%) |
-| Same weights at 64×64, untrained | 58.1% | not measured |
-| Distilled, 64×64 | 28.7% | 39.4% (36–43%) |
+| FLARE's, 88×88 | — | 34.5% (31–39%) |
+| 64×64, its own features as the only target | 400 video-hours of AVYT | 38.3% (34–43%) |
+| 64×64, both targets | 197 video-hours of both sources | 36.8% (33–41%) |
+| 64×64, both targets | 600 video-hours of both sources | 36.0% (32–40%) |
 
-The four points lost are before any adaptation: the front end never saw a VoxCeleb2 clip, and the layers behind it were not retrained on its features.
+On 600 clips the last one scores 29.9% against 28.9% for FLARE's own. It reproduces FLARE's encoder output with a cosine similarity of 0.975 on the dev shards, was still improving slowly when its 600 hours ended, and costs 1.7 times less (301 ms against 508 ms per second of video on one CPU thread, in floats). The same weights at 64×64 without this training are unusable (58% dev WER against 24.5%, measured 2026-11-27 on an earlier checkpoint).
 
-**Stored size.** With that 64×64 front end, rounding every weight matrix to 8 bits per output channel leaves dev WER unchanged (28.7%) at 354 MB, against 1.4 GB in 32-bit floats. At 6 bits it is 30.9% at 266 MB; at 5 and 4 bits plain rounding breaks it (43% and 55%).
+**Fewer bits.** The export uses 8 bits. Plain rounding to fewer breaks the model: on that earlier checkpoint dev WER went from 28.7% at 8 bits to 30.9% at 6 bits (266 MB), 43% at 5 and 55% at 4.
 
 ## Watch
 
@@ -170,7 +172,7 @@ The export packages live in a folder of their own: the app runs from the model e
 - **`encoder-int8.ort`** (364 MB for the 355M model): video at the front end's frame size to the text side's states and CTC scores. Every product with a stored weight matrix runs in 8-bit integers (ONNX Runtime's dynamic quantization of `MatMul`); convolutions and attention's products of two activations stay in floats.
 - **`decoder.onnx`** (28 MB): states and the tokens so far to the next token's scores.
 - **`encoder.onnx`** (1.4 GB): the float reference the 8-bit file is checked against. Not for a phone.
-- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graph and the 8-bit graph. Measured for the model above: 38.1%, 38.1% and 38.3% (159 clips, beam 5).
+- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graph and the 8-bit graph. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.4%.
 - **Loading it:** the 8-bit file is already optimized and in ONNX Runtime's own format, so the browser can use its weights in place. Create the session with `graphOptimizationLevel: 'disabled'` and the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'`, as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
 - **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
 
@@ -178,9 +180,9 @@ Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebA
 
 | CPU threads | Per second of video |
 | --- | --- |
-| 1 | 454 ms |
-| 2 | 278 ms |
-| 4 | 195 ms |
+| 1 | 444 ms |
+| 2 | 258 ms |
+| 4 | 182 ms |
 
 In floats the same model takes 711 ms on one thread and 4 GB of memory, so the 8-bit file is the only one a phone can run.
 
