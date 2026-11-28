@@ -3,11 +3,14 @@
 
 Writes into ``--output``:
 
-- ``encoder.onnx``: normalized video (1, T, R, R) at the front end's frame size to the text side's
-  states (1, T, D) and CTC log-probabilities (1, T, V), in 32-bit floats. The reference; four
-  times too large for a phone;
-- ``encoder-int8.ort``: the same with every weight matrix stored and multiplied as 8-bit integers,
-  in ONNX Runtime's own format, which the browser reads in place instead of copying each weight;
+- ``frontend.onnx``: normalized video (1, T, R, R) at the front end's frame size to one standardized
+  feature vector per frame (1, T, 768), in 32-bit floats. Small enough for a phone, and the part a
+  browser can run on the GPU;
+- ``encoder.onnx``: those features to the text side's states (1, T, D) and CTC log-probabilities
+  (1, T, V), in floats. The reference; four times too large for a phone;
+- ``frontend-int8.ort`` and ``encoder-int8.ort``: the same two with every weight matrix stored and
+  multiplied as 8-bit integers, in ONNX Runtime's own format, which the browser reads in place
+  instead of copying each weight. What a phone's CPU runs;
 - ``decoder.onnx``: states and the tokens so far to the next token's log-probabilities;
 - ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
 
@@ -45,12 +48,12 @@ def attention_for_export(module: nn.MultiheadAttention, query, key, value, attn_
     return attended if module.batch_first else attended.transpose(0, 1), None
 
 
-class EncoderForExport(nn.Module):
-    """Everything before the decoder, for one clip, so nothing is padded."""
+class FrontendForExport(nn.Module):
+    """One clip's frames to one standardized feature vector each."""
 
     def __init__(self, model: LipReader):
         super().__init__()
-        self.model = model
+        self.frontend = model.frontend
         # The 3D stem written as a 2D convolution over 5 stacked frames. It gives the same numbers,
         # and 2D convolutions are what browser back ends run best.
         self.stem = nn.Conv2d(5, 96, 4, 4, bias=False)
@@ -60,9 +63,18 @@ class EncoderForExport(nn.Module):
         frames = video.shape[1]
         padded = F.pad(video, (0, 0, 0, 0, 2, 2))
         windows = torch.stack([padded[0, index:index + frames] for index in range(5)], 1)  # (T, 5, R, R)
-        frontend = self.model.frontend
-        features = F.layer_norm(frontend.trunk(frontend.frontend3D[1](self.stem(windows)))[None], (Frontend.dim,))
-        padding = torch.zeros(features.shape[:2], dtype=torch.bool, device=video.device)
+        return F.layer_norm(self.frontend.trunk(self.frontend.frontend3D[1](self.stem(windows)))[None], (Frontend.dim,))
+
+
+class EncoderForExport(nn.Module):
+    """The front end's features to the text side's states and CTC scores, for one clip, so nothing is padded."""
+
+    def __init__(self, model: LipReader):
+        super().__init__()
+        self.model = model
+
+    def forward(self, features):
+        padding = torch.zeros(features.shape[:2], dtype=torch.bool, device=features.device)
         deep = F.layer_norm(self.model.flare(features, padding), (Frontend.dim,))
         states = self.model.read(deep, padding)
         return states, self.model.ctc(states).log_softmax(-1)
@@ -80,7 +92,7 @@ class DecoderForExport(nn.Module):
 
 
 def export(model: LipReader, output: Path) -> dict:
-    """Write the three graphs; returns each file's size in MB."""
+    """Write the five graphs; returns each file's size in MB."""
     import onnxruntime
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
@@ -91,12 +103,16 @@ def export(model: LipReader, output: Path) -> dict:
         module.forward = functools.partial(attention_for_export, module)
     try:
         video = torch.randn(1, 30, model.resolution, model.resolution)
-        encoder = EncoderForExport(model).eval()
-        torch.onnx.export(encoder, (video,), str(output / 'encoder.onnx'), input_names=['video'],
-                          output_names=['states', 'ctc'], opset_version=OPSET, dynamo=False,
-                          dynamic_axes={'video': {1: 'frames'}, 'states': {1: 'frames'}, 'ctc': {1: 'frames'}})
+        frontend, encoder = FrontendForExport(model).eval(), EncoderForExport(model).eval()
+        torch.onnx.export(frontend, (video,), str(output / 'frontend.onnx'), input_names=['video'], output_names=['features'],
+                          opset_version=OPSET, dynamo=False, dynamic_axes={'video': {1: 'frames'}, 'features': {1: 'frames'}})
         with torch.no_grad():
-            states = encoder(video)[0]
+            features = frontend(video)
+        torch.onnx.export(encoder, (features,), str(output / 'encoder.onnx'), input_names=['features'],
+                          output_names=['states', 'ctc'], opset_version=OPSET, dynamo=False,
+                          dynamic_axes={'features': {1: 'frames'}, 'states': {1: 'frames'}, 'ctc': {1: 'frames'}})
+        with torch.no_grad():
+            states = encoder(features)[0]
         tokens = torch.full((1, 3), model.sos_eos, dtype=torch.long)
         torch.onnx.export(DecoderForExport(model).eval(), (states, tokens), str(output / 'decoder.onnx'),
                           input_names=['states', 'tokens'], output_names=['scores'], opset_version=OPSET, dynamo=False,
@@ -105,19 +121,22 @@ def export(model: LipReader, output: Path) -> dict:
     finally:
         for module in attentions:
             del module.forward  # Back to the class's own.
-    # Only products with a stored weight matrix become 8-bit; attention's products of two activations stay float.
-    quantize_dynamic(output / 'encoder.onnx', output / 'encoder-int8.onnx', op_types_to_quantize=['MatMul'],
-                     weight_type=QuantType.QInt8)
-    # Saved already optimized, in the runtime's own format: the browser then needs
-    # graphOptimizationLevel 'disabled' and the session entries use_ort_model_bytes_directly and
-    # use_ort_model_bytes_for_initializers set to '1' (a third less memory).
-    options = onnxruntime.SessionOptions()
-    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
-    options.optimized_model_filepath = str(output / 'encoder-int8.ort')
-    options.add_session_config_entry('session.save_model_format', 'ORT')
-    onnxruntime.InferenceSession(str(output / 'encoder-int8.onnx'), options, providers=['CPUExecutionProvider'])
-    (output / 'encoder-int8.onnx').unlink()
-    return {path.name: round(path.stat().st_size / 1e6, 1) for path in sorted(output.glob('encoder*')) + [output / 'decoder.onnx']}
+    for name in ('frontend', 'encoder'):
+        rounded = output / f'{name}-int8.onnx'
+        # Only products with a stored weight matrix become 8-bit; convolutions and attention's
+        # products of two activations stay float.
+        quantize_dynamic(output / f'{name}.onnx', rounded, op_types_to_quantize=['MatMul'], weight_type=QuantType.QInt8)
+        # Saved already optimized, in the runtime's own format: the browser then needs
+        # graphOptimizationLevel 'disabled' and the session entries use_ort_model_bytes_directly and
+        # use_ort_model_bytes_for_initializers set to '1' (a third less memory).
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        options.optimized_model_filepath = str(output / f'{name}-int8.ort')
+        options.add_session_config_entry('session.save_model_format', 'ORT')
+        onnxruntime.InferenceSession(str(rounded), options, providers=['CPUExecutionProvider'])
+        rounded.unlink()
+    names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'decoder.onnx')
+    return {name: round((output / name).stat().st_size / 1e6, 1) for name in names}
 
 
 def session(path: Path, threads: int = 8):
@@ -155,7 +174,9 @@ def main():
         device = torch.device('cuda')
         model = model.to(device)
         vocabulary = Vocabulary(args.vocabulary)
-        encoders = {'float': session(args.output / 'encoder.onnx'), 'int8': session(args.output / 'encoder-int8.ort')}
+        # Each pair is a front end and the encoder that reads it.
+        encoders = {'float': (session(args.output / 'frontend.onnx'), session(args.output / 'encoder.onnx')),
+                    'int8': (session(args.output / 'frontend-int8.ort'), session(args.output / 'encoder-int8.ort'))}
         decoder = session(args.output / 'decoder.onnx')
         rows = {'torch': [], **{name: [] for name in encoders}}
         agree = {name: [0, 0] for name in encoders}  # Frames whose best CTC token is the PyTorch model's; frames.
@@ -175,8 +196,8 @@ def main():
                     wanted = model.decode_step(prefix, states, torch.zeros_like(states[..., 0], dtype=torch.bool))[:, -1].log_softmax(-1)
                     got = decoder.run(None, {'states': states.cpu().numpy(), 'tokens': prefix.cpu().numpy()})[0]
                     decoder_gap = max(decoder_gap, float((torch.from_numpy(got) - wanted.cpu()).abs().max()))
-                    for name, encoder in encoders.items():
-                        exported, ctc = encoder.run(None, {'video': clip.cpu().numpy()})
+                    for name, (frontend, encoder) in encoders.items():
+                        exported, ctc = encoder.run(None, {'features': frontend.run(None, {'video': clip.cpu().numpy()})[0]})
                         agree[name][0] += int((torch.from_numpy(ctc).argmax(-1)[0] == best).sum())
                         agree[name][1] += len(best)
                         ids = model.search(torch.from_numpy(exported).to(device), beam=args.beam)
