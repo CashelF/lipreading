@@ -180,20 +180,19 @@ FLARE_DEPTH = 18
 
 
 class FlareStack(nn.Module):
-    """Some of FLARE's 18 encoder layers, with the steps FLARE runs before them, starting from its weights.
+    """Some or all of FLARE's 18 encoder layers, with the steps FLARE runs before them, starting from its weights.
 
-    With all 18 this is FLARE's encoder and is never trained. With fewer, the layers that are left
-    are trained to give what all 18 gave. ``keep`` lists the layers kept, by their place in FLARE.
+    ``keep`` lists the layers kept, by their place in FLARE. ``frozen`` leaves them as FLARE trained
+    them: no gradients and no dropout, whatever the model around them does.
     """
 
-    def __init__(self, keep):
+    def __init__(self, keep, frozen: bool = False):
         super().__init__()
-        self.keep = sorted(keep)
-        self.whole = self.keep == list(range(FLARE_DEPTH))
+        self.keep, self.frozen = sorted(keep), frozen
         self.lip_proj = nn.Linear(TEACHER_DIM, TEACHER_DIM)
         self.mix_norm, self.mix_proj = nn.LayerNorm(3 * TEACHER_DIM), nn.Linear(3 * TEACHER_DIM, TEACHER_DIM)
         self.layers = nn.ModuleList(FlareLayer() for _ in self.keep)
-        self.requires_grad_(not self.whole)
+        self.requires_grad_(not frozen)
         self.train()
 
     def load_flare(self, state: dict):
@@ -209,27 +208,21 @@ class FlareStack(nn.Module):
         self.load_state_dict(chosen)
 
     def train(self, mode: bool = True):
-        # FLARE's own encoder is frozen: it never drops activations, whatever the model around it does.
-        return super().train(mode and not self.whole)
+        return super().train(mode and not self.frozen)
 
-    def forward(self, features, padding) -> list:
-        """The output of every layer, in order; the last is the stack's output."""
+    def forward(self, features, padding):
         lip = self.lip_proj(features)
         # FLARE joins three streams here: audio, face and lip. The first two are absent, as in its lip-only use.
         x = self.mix_proj(self.mix_norm(torch.cat([torch.zeros_like(lip), torch.zeros_like(lip), lip], -1)))
-        outputs = []
         for layer in self.layers:
             x = layer(x, padding)
-            outputs.append(x)
-        return outputs
+        return x
 
 
 def positions(length: int, dim: int, device) -> torch.Tensor:
     position = torch.arange(length, device=device).unsqueeze(1)
     scale = torch.exp(torch.arange(0, dim, 2, device=device) * (-math.log(10000.0) / dim))
-    table = torch.zeros(length, dim, device=device)
-    table[:, 0::2], table[:, 1::2] = torch.sin(position * scale), torch.cos(position * scale)
-    return table
+    return torch.stack([torch.sin(position * scale), torch.cos(position * scale)], -1).flatten(1)  # sin, cos, sin, ...
 
 
 class LipReader(nn.Module):
@@ -237,13 +230,14 @@ class LipReader(nn.Module):
     Conformer of ``layers`` layers, a CTC head and an attention decoder.
 
     Trained in two stages (docs/TRAINING.md). First the text side learns to read FLARE's whole
-    encoder, which is left as it is. Then encoder layers are dropped (``keep`` lists those that
-    stay) and what is left is trained, text side included, to give what the whole encoder gave.
+    encoder, which is left as it is (``frozen``) and read from its stored output. Then everything
+    behind the front end is trained together, with all 18 layers or with some dropped (``keep``
+    lists those that stay), to give what the whole encoder gave while reading text.
     Training reads the front end's output from disk (``extract_features.py``), so every method
     below takes those features. On video, call ``front`` first.
     """
 
-    def __init__(self, vocab_size: int, *, keep=range(FLARE_DEPTH), dim: int = 256, layers: int = 12, heads: int = 4,
+    def __init__(self, vocab_size: int, *, keep=range(FLARE_DEPTH), frozen: bool = False, dim: int = 256, layers: int = 12, heads: int = 4,
                  decoder_layers: int = 6, dropout: float = 0.1, resolution: int = 88):
         super().__init__()
         self.vocab_size, self.dim = vocab_size, dim
@@ -251,7 +245,9 @@ class LipReader(nn.Module):
         self.resolution = resolution
         self.sos_eos = vocab_size - 1
         self.frontend = Frontend().requires_grad_(False)
-        self.flare = FlareStack(keep)
+        if frozen and sorted(keep) != list(range(FLARE_DEPTH)):
+            raise ValueError("Only FLARE's whole encoder can stay frozen: its stored output stands in for it.")
+        self.flare = FlareStack(keep, frozen)
         self.project = nn.Sequential(nn.Linear(TEACHER_DIM, dim), nn.LayerNorm(dim))
         self.encoder = Conformer(dim, heads, 4 * dim, layers, 31, dropout=dropout)
         self.ctc = nn.Linear(dim, vocab_size)
@@ -267,15 +263,19 @@ class LipReader(nn.Module):
 
     def encode(self, features, lengths, flare=None):
         """features: (B, T, 768). Returns the text side's states, their lengths, a padding mask and the
-        output of each FLARE layer, standardized per frame as the stored features are. ``flare``
-        supplies the last of those when it is already known: training the text side on FLARE's
-        whole encoder reads it from disk instead of running 18 layers."""
+        FLARE layers' output, standardized per frame as the stored features are. ``flare`` supplies
+        that output when it is already known: training the text side on FLARE's frozen encoder reads
+        it from disk instead of running 18 layers."""
         features = features[:, :int(lengths.max())]
         padding = torch.arange(features.shape[1], device=features.device)[None] >= lengths[:, None]
-        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.flare.whole):
-            deep = self.flare(features, padding) if flare is None else [flare[:, :features.shape[1]]]
-            deep = [F.layer_norm(layer.float(), (TEACHER_DIM,)) for layer in deep]
-        x = self.project(deep[-1]).transpose(0, 1)  # (T, B, D)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.flare.frozen):
+            deep = self.flare(features, padding) if flare is None else flare[:, :features.shape[1]]
+            deep = F.layer_norm(deep.float(), (TEACHER_DIM,))
+        return self.read(deep, padding), lengths, padding, deep
+
+    def read(self, deep, padding):
+        """The text side's states (B, T, D) from the FLARE layers' standardized output."""
+        x = self.project(deep).transpose(0, 1)  # (T, B, D)
         for layer in self.encoder.conformer_layers:
             # torchaudio's ConformerLayer.forward, with one addition: padded frames are zeroed just before
             # the depthwise convolution, as its own edge padding would be. Without that they leak into the
@@ -290,24 +290,24 @@ class LipReader(nn.Module):
                 y = step(y.masked_fill(padding[:, None], 0)) if step is rest[0] else step(y)
             x = y.permute(2, 0, 1) + x
             x = layer.final_layer_norm(layer.ffn2(x) * 0.5 + x)
-        return x.transpose(0, 1), lengths, padding, deep
+        return x.transpose(0, 1)
 
     def decode_step(self, tokens, states, padding):
         """Next-token logits for every position of ``tokens`` (B, U)."""
         length = tokens.shape[1]
         x = self.embed(tokens) * math.sqrt(self.dim) + positions(length, self.dim, tokens.device)
-        causal = torch.triu(torch.ones(length, length, dtype=torch.bool, device=tokens.device), 1)
+        order = torch.arange(length, device=tokens.device)
+        causal = order[None] > order[:, None]  # A position never sees the ones after it.
         y = self.decoder(x, states, tgt_mask=causal, memory_key_padding_mask=padding)
         return self.output(y)
 
     def forward(self, features, lengths, targets, target_lengths, *, teacher=None, teacher_weight: float = 0.0,
                 ctc_weight: float = 0.1, smoothing: float = 0.1):
-        """targets: (B, U) padded with 0. teacher: None, or what FLARE's whole encoder gave, standardized
-        (B, T, 768): its output, or a list with its output at the place of each layer this model keeps.
+        """targets: (B, U) padded with 0; teacher: FLARE's standardized encoder output (B, T, 768), or None.
 
         Returns (loss, ctc_loss, attention_loss, teacher_loss): the text losses per token, the teacher loss per frame.
         """
-        states, lengths, padding, deep = self.encode(features, lengths, teacher if self.flare.whole else None)
+        states, lengths, padding, deep = self.encode(features, lengths, teacher if self.flare.frozen else None)
         log_probs = self.ctc(states).float().log_softmax(-1).transpose(0, 1)
         # Both text losses are per token, so the weights mean what they say whatever the clip length.
         ctc = F.ctc_loss(log_probs, targets, lengths, target_lengths, blank=0, reduction='sum', zero_infinity=True)
@@ -323,14 +323,11 @@ class LipReader(nn.Module):
         attention = F.cross_entropy(logits.flatten(0, 1), expected.flatten(), ignore_index=-100,
                                     label_smoothing=smoothing)
         copied = ctc.new_zeros(())
-        if teacher is not None and not self.flare.whole:
-            # The layers that are left must give what FLARE's whole encoder gave for the same frames:
-            # distance plus direction. Text alone is one signal per clip; this is one per frame. With a
-            # target for every kept layer, each learns to stand in for the layers dropped before it.
-            pairs = list(zip(deep, teacher, strict=True)) if isinstance(teacher, list) else [(deep[-1], teacher)]
-            for mine, theirs in pairs:
-                predicted, wanted = mine[~padding], theirs[:, :mine.shape[1]][~padding]
-                copied = copied + (F.l1_loss(predicted, wanted) + 1 - F.cosine_similarity(predicted, wanted, dim=-1).mean()) / len(pairs)
+        if teacher is not None and not self.flare.frozen:
+            # The trained layers must give what FLARE's whole encoder gave for the same frames:
+            # distance plus direction. Text alone is one signal per clip; this is one per frame.
+            predicted, wanted = deep[~padding], teacher[:, :deep.shape[1]][~padding]
+            copied = F.l1_loss(predicted, wanted) + 1 - F.cosine_similarity(predicted, wanted, dim=-1).mean()
         loss = ctc_weight * ctc + (1 - ctc_weight) * attention + teacher_weight * copied
         return loss, ctc.detach(), attention.detach(), copied.detach()
 
@@ -353,14 +350,22 @@ class LipReader(nn.Module):
         return results
 
     @torch.no_grad()
-    def beam_search(self, features, length, *, beam: int = 10, ctc_weight: float = 0.1, max_tokens: int = 120,
-                    length_bonus: float = 0.5) -> list[int]:
-        """One clip. Attention beam search, then rescoring of finished beams with the CTC head."""
-        states, lengths, padding, _ = self.encode(features[None], length[None])
+    def beam_search(self, features, length, **options) -> list[int]:
+        """One clip's features (T, 768) to token ids."""
+        states, _, _, _ = self.encode(features[None], length[None])
+        return self.search(states, **options)
+
+    @torch.no_grad()
+    def search(self, states, *, beam: int = 10, ctc_weight: float = 0.1, max_tokens: int = 120,
+               length_bonus: float = 0.5) -> list[int]:
+        """One clip's text-side states (1, T, D) to token ids: attention beam search, then rescoring of
+        finished beams with the CTC head."""
+        lengths = torch.tensor([states.shape[1]], device=states.device)
+        padding = torch.zeros(states.shape[:2], dtype=torch.bool, device=states.device)
         ctc_log_probs = self.ctc(states).float().log_softmax(-1).transpose(0, 1)
         beams, finished = [([self.sos_eos], 0.0)], []
         for _ in range(max_tokens):
-            tokens = torch.tensor([prefix for prefix, _ in beams], device=features.device)
+            tokens = torch.tensor([prefix for prefix, _ in beams], device=states.device)
             scores = self.decode_step(tokens, states.expand(len(beams), -1, -1),
                                       padding.expand(len(beams), -1))[:, -1].float().log_softmax(-1)
             best, index = scores.topk(beam, -1)
@@ -379,8 +384,8 @@ class LipReader(nn.Module):
             words = [token for token in prefix[1:] if token != self.sos_eos]
             score = total + length_bonus * len(words)
             if words and ctc_weight:
-                target = torch.tensor([words], device=features.device)
-                ctc = -F.ctc_loss(ctc_log_probs, target, lengths, torch.tensor([len(words)], device=features.device),
+                target = torch.tensor([words], device=states.device)
+                ctc = -F.ctc_loss(ctc_log_probs, target, lengths, torch.tensor([len(words)], device=states.device),
                                   blank=0, reduction='sum', zero_infinity=True)
                 score = (1 - ctc_weight) * score + ctc_weight * float(ctc)
             rescored.append((score, words))

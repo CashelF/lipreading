@@ -1,0 +1,55 @@
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+from training.phone_test.server import handler
+
+
+@pytest.fixture
+def served(tmp_path):
+    model, runtime = tmp_path / 'model', tmp_path / 'runtime'
+    model.mkdir()
+    runtime.mkdir()
+    (model / 'export.json').write_text('{"resolution": 64}')
+    (runtime / 'ort.wasm.min.js').write_text('// runtime')
+    (tmp_path / 'secret.txt').write_text('not served')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler(model, runtime))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{server.server_port}', model
+    server.shutdown()
+
+
+def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
+    address, _ = served
+    page = urllib.request.urlopen(address + '/?auto')
+    assert b'Lipreader speed test' in page.read()
+    # Without these two headers a browser gives the page one CPU thread.
+    assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
+    assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'
+    assert json.load(urllib.request.urlopen(address + '/model/export.json')) == {'resolution': 64}
+    assert urllib.request.urlopen(address + '/ort/ort.wasm.min.js').read() == b'// runtime'
+
+
+@pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/model/', '/other/export.json'])
+def test_serves_nothing_else(served, path):
+    address, _ = served
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(address + path)
+    assert error.value.code == 404
+
+
+def test_records_each_report_and_rejects_what_is_not_json(served):
+    address, model = served
+    send = lambda body, path='/result': urllib.request.urlopen(urllib.request.Request(address + path, data=body, method='POST'))
+    assert send(json.dumps({'total_ms_per_video_second': 450}).encode()).status == 204
+    assert send(json.dumps({'error': 'out of memory'}).encode()).status == 204
+    rows = [json.loads(line) for line in (model / 'phone-results.jsonl').read_text().splitlines()]
+    assert [row.get('total_ms_per_video_second') for row in rows] == [450, None] and all('received' in row for row in rows)
+    for body, path in ((b'not json', '/result'), (b'{}', '/elsewhere')):
+        with pytest.raises(urllib.error.HTTPError):
+            send(body, path)
+    assert len((model / 'phone-results.jsonl').read_text().splitlines()) == 2

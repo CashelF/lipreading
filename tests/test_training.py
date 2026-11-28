@@ -218,11 +218,11 @@ def test_clip_targets_pair_each_clip_with_its_own_stored_features(tmp_path, voca
     # With FLARE's encoder behind it, the front end is also judged on what the encoder makes of its features,
     # and the gradient for that reaches the front end through the frozen encoder.
     torch.manual_seed(11)
-    frontend, flare = Frontend(), FlareStack([0]).requires_grad_(False).eval()
+    frontend, flare = Frontend(), FlareStack([0], frozen=True)
     video, frames = torch.randn(2, 5, 64, 64), torch.tensor([5, 3])
     with torch.no_grad():
         features = torch.nn.functional.layer_norm(frontend(video), (768,))
-        deep = torch.nn.functional.layer_norm(flare(features, torch.arange(5)[None] >= frames[:, None])[-1], (768,))
+        deep = torch.nn.functional.layer_norm(flare(features, torch.arange(5)[None] >= frames[:, None]), (768,))
     loss, cosine, deep_cosine = both_distances(frontend, flare, video, torch.cat([features, deep], -1), frames)
     assert float(loss) == pytest.approx(0, abs=1e-3) and float(deep_cosine) == pytest.approx(1, abs=1e-3)
     loss, _, deep_cosine = both_distances(frontend, flare, video, torch.cat([features, deep.roll(1, -1)], -1), frames)
@@ -317,18 +317,7 @@ def test_teacher_loss_counts_only_real_frames_and_is_zero_for_a_perfect_copy(voc
         assert float(model(features, frames, tokens, counts, teacher=changed)[3]) == pytest.approx(float(teacher), rel=1e-5)
         # The target is what the FLARE layers that are left put out, standardized per frame.
         _, _, _, deep = model.encode(features, frames)
-        assert float(model(features, frames, tokens, counts, teacher=deep[-1])[3]) == pytest.approx(0, abs=1e-5)
-    # With a target for each kept layer, every layer carries an equal share and the count must match.
-    model = LipReader(words.size, **{**TINY, 'keep': [0, 1]}).eval()
-    with torch.no_grad():
-        _, _, _, deep = model.encode(features, frames)
-        both = float(model(features, frames, tokens, counts, teacher=[wanted, wanted])[3])
-        first = float(model(features, frames, tokens, counts, teacher=[wanted, deep[1]])[3])
-        last = float(model(features, frames, tokens, counts, teacher=[deep[0], wanted])[3])
-        assert first + last == pytest.approx(both, rel=1e-4) and first > 0 and last > 0
         assert float(model(features, frames, tokens, counts, teacher=deep)[3]) == pytest.approx(0, abs=1e-5)
-        with pytest.raises(ValueError):
-            model(features, frames, tokens, counts, teacher=[wanted])
 
 
 def test_a_clip_is_encoded_the_same_alone_or_beside_a_longer_clip(vocabulary):
@@ -380,8 +369,7 @@ def test_flare_stack_loads_the_layers_it_keeps_and_ignores_padding():
     with torch.no_grad():
         together = stack(features, padding)
         alone = stack(features[1:, :25], padding[1:, :25])
-    assert len(together) == 2 and together[-1].shape == (2, 60, 768)  # One output per layer.
-    assert all(torch.allclose(batched[1, :25], single[0], atol=1e-4) for batched, single in zip(together, alone))
+    assert together.shape == (2, 60, 768) and torch.allclose(together[1, :25], alone[0], atol=1e-4)
 
 
 def test_whole_flare_encoder_is_frozen_and_read_from_stored_features(vocabulary, monkeypatch):
@@ -391,8 +379,8 @@ def test_whole_flare_encoder_is_frozen_and_read_from_stored_features(vocabulary,
     words = Vocabulary(vocabulary)
     features, frames, tokens, counts = tiny_batch(words)
     stored = torch.randn(2, 30, 768)
-    model = LipReader(words.size, **TINY)
-    assert model.flare.whole and not model.flare.training and not any(module.training for module in model.flare.modules())
+    model = LipReader(words.size, **TINY, frozen=True)
+    assert not model.flare.training and not any(module.training for module in model.flare.modules())
     model.train()
     assert not model.flare.training  # Never leaves evaluation mode: no dropout in a frozen encoder.
     loss, _, _, teacher = model(features, frames, tokens, counts, teacher=stored, teacher_weight=1.0)
@@ -405,6 +393,13 @@ def test_whole_flare_encoder_is_frozen_and_read_from_stored_features(vocabulary,
         assert torch.allclose(states, again)  # The stored FLARE output is all the text side reads...
         computed, _, _, _ = model.encode(features, frames)
         assert not torch.allclose(states, computed)  # ...and on video the layers run instead.
+    # The second stage trains the same layers: gradients reach them and the teacher loss counts.
+    model = LipReader(words.size, **TINY)
+    loss, _, _, teacher = model(features, frames, tokens, counts, teacher=stored, teacher_weight=1.0)
+    loss.backward()
+    assert teacher > 0 and all(p.grad is not None for p in model.flare.parameters())
+    with pytest.raises(ValueError):  # A cut-down encoder has no stored output to stand in for it.
+        LipReader(words.size, **{**TINY, 'keep': []}, frozen=True)
 
 
 def test_padding_does_not_change_a_clips_loss(vocabulary):
@@ -420,6 +415,32 @@ def test_padding_does_not_change_a_clips_loss(vocabulary):
         padded_tokens = torch.cat([tokens, torch.zeros(1, 3, dtype=torch.long)], 1)
         padded = model(padded_features, torch.tensor([24]), padded_tokens, count)[0]
     assert float(alone) == pytest.approx(float(padded), rel=1e-4)
+
+
+def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
+    pytest.importorskip('onnx')
+    pytest.importorskip('onnxruntime')
+    from training.export import export, session
+
+    words = Vocabulary(vocabulary)
+    torch.manual_seed(0)
+    model = LipReader(words.size, **TINY, resolution=64).eval()
+    sizes = export(model, tmp_path)
+    assert sizes['encoder-int8.ort'] < 0.5 * sizes['encoder.onnx']
+    # 47 frames, 2 beams and 7 tokens: none of them what the export's example used.
+    video, tokens = torch.randn(1, 47, 64, 64), torch.randint(1, words.size, (2, 7))
+    with torch.no_grad():
+        states, _, padding, _ = model.encode(model.front(video), torch.tensor([47]))
+        ctc = model.ctc(states).log_softmax(-1)
+        scores = model.decode_step(tokens, states.expand(2, -1, -1), padding.expand(2, -1))[:, -1].log_softmax(-1)
+    got_states, got_ctc = session(tmp_path / 'encoder.onnx', 1).run(None, {'video': video.numpy()})
+    assert np.allclose(got_states, states.numpy(), atol=2e-3) and np.allclose(got_ctc, ctc.numpy(), atol=2e-3)
+    feeds = {'states': states.expand(2, -1, -1).numpy(), 'tokens': tokens.numpy()}
+    assert np.allclose(session(tmp_path / 'decoder.onnx', 1).run(None, feeds)[0], scores.numpy(), atol=2e-3)
+    # 8-bit weights give nearly the same states, not the same.
+    small = torch.from_numpy(session(tmp_path / 'encoder-int8.ort', 1).run(None, {'video': video.numpy()})[0])
+    assert float(torch.nn.functional.cosine_similarity(small, states, dim=-1).mean()) > 0.95
+    assert not np.allclose(small.numpy(), states.numpy(), atol=1e-6)
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():

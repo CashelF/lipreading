@@ -24,10 +24,11 @@ from training.text import Vocabulary
 def load(checkpoint_path: Path, device, frontend_path: Path | None = None) -> LipReader:
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     config = checkpoint['config']
-    model = LipReader(config['vocab_size'], keep=config['keep'], dim=config['dim'], layers=config['layers'])
+    model = LipReader(config['vocab_size'], keep=config['keep'], dim=config['dim'], layers=config['layers'],
+                      resolution=config['resolution'])
     model.load_state_dict(checkpoint['model'])
     if frontend_path:
-        # A cheaper front end from train_frontend.py, in place of the one the checkpoint was trained behind.
+        # A front end from train_frontend.py, in place of the one the checkpoint was trained behind.
         cheaper = torch.load(frontend_path, map_location='cpu')
         model.frontend.load_state_dict(cheaper['frontend'])
         model.resolution = cheaper['resolution']

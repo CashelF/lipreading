@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Export a trained checkpoint for the browser (ONNX), and measure what the exported files give.
+
+Writes into ``--output``:
+
+- ``encoder.onnx``: normalized video (1, T, R, R) at the front end's frame size to the text side's
+  states (1, T, D) and CTC log-probabilities (1, T, V), in 32-bit floats. The reference; four
+  times too large for a phone;
+- ``encoder-int8.ort``: the same with every weight matrix stored and multiplied as 8-bit integers,
+  in ONNX Runtime's own format, which the browser reads in place instead of copying each weight;
+- ``decoder.onnx``: states and the tokens so far to the next token's log-probabilities;
+- ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
+
+Needs ``onnx`` and ``onnxruntime``, which the model environment does not carry (docs/TRAINING.md).
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from training.model import Frontend, LipReader, shrink
+
+OPSET = 17
+
+
+def attention_for_export(module: nn.MultiheadAttention, query, key, value, attn_mask=None, **_):
+    """What nn.MultiheadAttention gives for unpadded input. Its own code reads the sequence length in a
+    way a traced export freezes at the example's length. ``attn_mask`` marks what to hide."""
+    if not module.batch_first:
+        query, key, value = (x.transpose(0, 1) for x in (query, key, value))
+    weights, biases = module.in_proj_weight.chunk(3), module.in_proj_bias.chunk(3)
+    query, key, value = (F.linear(x, weight, bias).view(x.shape[0], x.shape[1], module.num_heads, -1).transpose(1, 2)
+                         for x, weight, bias in zip((query, key, value), weights, biases))
+    attended = F.scaled_dot_product_attention(query, key, value, attn_mask=None if attn_mask is None else ~attn_mask)
+    attended = module.out_proj(attended.transpose(1, 2).reshape(attended.shape[0], attended.shape[2], -1))
+    return attended if module.batch_first else attended.transpose(0, 1), None
+
+
+class EncoderForExport(nn.Module):
+    """Everything before the decoder, for one clip, so nothing is padded."""
+
+    def __init__(self, model: LipReader):
+        super().__init__()
+        self.model = model
+        # The 3D stem written as a 2D convolution over 5 stacked frames. It gives the same numbers,
+        # and 2D convolutions are what browser back ends run best.
+        self.stem = nn.Conv2d(5, 96, 4, 4, bias=False)
+        self.stem.weight.data.copy_(model.frontend.frontend3D[0].weight.data[:, 0])
+
+    def forward(self, video):
+        frames = video.shape[1]
+        padded = F.pad(video, (0, 0, 0, 0, 2, 2))
+        windows = torch.stack([padded[0, index:index + frames] for index in range(5)], 1)  # (T, 5, R, R)
+        frontend = self.model.frontend
+        features = F.layer_norm(frontend.trunk(frontend.frontend3D[1](self.stem(windows)))[None], (Frontend.dim,))
+        padding = torch.zeros(features.shape[:2], dtype=torch.bool, device=video.device)
+        deep = F.layer_norm(self.model.flare(features, padding), (Frontend.dim,))
+        states = self.model.read(deep, padding)
+        return states, self.model.ctc(states).log_softmax(-1)
+
+
+class DecoderForExport(nn.Module):
+    def __init__(self, model: LipReader):
+        super().__init__()
+        self.model = model
+
+    def forward(self, states, tokens):
+        """states (B, T, D); tokens (B, U), each row starting with the sentence marker. Returns (B, V)."""
+        padding = torch.zeros(states.shape[:2], dtype=torch.bool, device=states.device)
+        return self.model.decode_step(tokens, states, padding)[:, -1].log_softmax(-1)
+
+
+def export(model: LipReader, output: Path) -> dict:
+    """Write the three graphs; returns each file's size in MB."""
+    import onnxruntime
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    output.mkdir(parents=True, exist_ok=True)
+    model = model.cpu().float().eval()
+    attentions = [module for module in model.modules() if isinstance(module, nn.MultiheadAttention)]
+    for module in attentions:
+        module.forward = functools.partial(attention_for_export, module)
+    try:
+        video = torch.randn(1, 30, model.resolution, model.resolution)
+        encoder = EncoderForExport(model).eval()
+        torch.onnx.export(encoder, (video,), str(output / 'encoder.onnx'), input_names=['video'],
+                          output_names=['states', 'ctc'], opset_version=OPSET, dynamo=False,
+                          dynamic_axes={'video': {1: 'frames'}, 'states': {1: 'frames'}, 'ctc': {1: 'frames'}})
+        with torch.no_grad():
+            states = encoder(video)[0]
+        tokens = torch.full((1, 3), model.sos_eos, dtype=torch.long)
+        torch.onnx.export(DecoderForExport(model).eval(), (states, tokens), str(output / 'decoder.onnx'),
+                          input_names=['states', 'tokens'], output_names=['scores'], opset_version=OPSET, dynamo=False,
+                          dynamic_axes={'states': {0: 'beams', 1: 'frames'}, 'tokens': {0: 'beams', 1: 'tokens'},
+                                        'scores': {0: 'beams'}})
+    finally:
+        for module in attentions:
+            del module.forward  # Back to the class's own.
+    # Only products with a stored weight matrix become 8-bit; attention's products of two activations stay float.
+    quantize_dynamic(output / 'encoder.onnx', output / 'encoder-int8.onnx', op_types_to_quantize=['MatMul'],
+                     weight_type=QuantType.QInt8)
+    # Saved already optimized, in the runtime's own format: the browser then needs
+    # graphOptimizationLevel 'disabled' and the session entries use_ort_model_bytes_directly and
+    # use_ort_model_bytes_for_initializers set to '1' (a third less memory).
+    options = onnxruntime.SessionOptions()
+    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+    options.optimized_model_filepath = str(output / 'encoder-int8.ort')
+    options.add_session_config_entry('session.save_model_format', 'ORT')
+    onnxruntime.InferenceSession(str(output / 'encoder-int8.onnx'), options, providers=['CPUExecutionProvider'])
+    (output / 'encoder-int8.onnx').unlink()
+    return {path.name: round(path.stat().st_size / 1e6, 1) for path in sorted(output.glob('encoder*')) + [output / 'decoder.onnx']}
+
+
+def session(path: Path, threads: int = 8):
+    import onnxruntime
+
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = threads
+    return onnxruntime.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--checkpoint', type=Path, required=True)
+    parser.add_argument('--frontend', type=Path, help='Front end from train_frontend.py to export in place of the checkpoint\'s.')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--vocabulary', type=Path, help='With --shards: score the exported encoders on held-out clips.')
+    parser.add_argument('--shards', type=Path, nargs='+')
+    parser.add_argument('--beam', type=int, default=5)
+    parser.add_argument('--limit', type=int, default=120)
+    args = parser.parse_args()
+
+    from training.evaluate import load
+
+    model = load(args.checkpoint, torch.device('cpu'), args.frontend)
+    report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution,
+              'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1), 'megabytes': export(model, args.output)}
+    if args.shards:
+        from torch.utils.data import DataLoader
+
+        from backend.word_errors import bootstrap_interval, corpus_wer, score
+        from training.data import ClipBatches, prepare
+        from training.text import Vocabulary
+
+        # The search runs on the GPU: Torch's CPU CTC loss is not safe with several threads (docs/TRAINING.md).
+        device = torch.device('cuda')
+        model = model.to(device)
+        vocabulary = Vocabulary(args.vocabulary)
+        encoders = {'float': session(args.output / 'encoder.onnx'), 'int8': session(args.output / 'encoder-int8.ort')}
+        decoder = session(args.output / 'decoder.onnx')
+        rows = {'torch': [], **{name: [] for name in encoders}}
+        agree = {name: [0, 0] for name in encoders}  # Frames whose best CTC token is the PyTorch model's; frames.
+        decoder_gap = 0.0
+        dataset = ClipBatches(args.shards, args.vocabulary, frames_per_batch=6000, shuffle=False, with_text=True)
+        for video, frames, _, _, texts in DataLoader(dataset, batch_size=None, num_workers=2):
+            small = shrink(prepare(video.to(device), frames), model.resolution)
+            for index, text in enumerate(texts):
+                clip = small[index:index + 1, :frames[index]]
+                with torch.no_grad():
+                    features = F.layer_norm(model.frontend(clip), (Frontend.dim,))
+                    states, _, _, _ = model.encode(features, frames[index:index + 1].to(device))
+                    best = model.ctc(states).argmax(-1)[0].cpu()
+                    ids = model.search(states, beam=args.beam)
+                    rows['torch'].append(score(text, vocabulary.decode(ids)))
+                    prefix = torch.tensor([[model.sos_eos] + ids[:5]], device=device)
+                    wanted = model.decode_step(prefix, states, torch.zeros_like(states[..., 0], dtype=torch.bool))[:, -1].log_softmax(-1)
+                    got = decoder.run(None, {'states': states.cpu().numpy(), 'tokens': prefix.cpu().numpy()})[0]
+                    decoder_gap = max(decoder_gap, float((torch.from_numpy(got) - wanted.cpu()).abs().max()))
+                    for name, encoder in encoders.items():
+                        exported, ctc = encoder.run(None, {'video': clip.cpu().numpy()})
+                        agree[name][0] += int((torch.from_numpy(ctc).argmax(-1)[0] == best).sum())
+                        agree[name][1] += len(best)
+                        ids = model.search(torch.from_numpy(exported).to(device), beam=args.beam)
+                        rows[name].append(score(text, vocabulary.decode(ids)))
+            if len(rows['torch']) >= args.limit:
+                break
+        report.update({'clips': len(rows['torch']), 'beam': args.beam, 'decoder_largest_difference': round(decoder_gap, 5),
+                       'wer': {name: corpus_wer(scored) for name, scored in rows.items()},
+                       'wer_95_interval': {name: bootstrap_interval(scored) for name, scored in rows.items()},
+                       'ctc_frames_agreeing': {name: round(same / total, 4) for name, (same, total) in agree.items()},
+                       'captions_saved': False})
+    print(json.dumps(report, indent=2))
+    (args.output / 'export.json').write_text(json.dumps(report, indent=2) + '\n')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
