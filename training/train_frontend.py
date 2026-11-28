@@ -72,7 +72,7 @@ def both_distances(frontend, flare, video, wanted, frames):
     features = F.layer_norm(frontend(video).float(), (Frontend.dim,))
     padding = torch.arange(features.shape[1], device=features.device)[None] >= frames.to(features.device)[:, None]
     near, cosine = distance(features, wanted[..., :Frontend.dim], frames)
-    far, deep_cosine = distance(flare(features, padding)[-1], wanted[..., Frontend.dim:], frames)
+    far, deep_cosine = distance(flare(features, padding), wanted[..., Frontend.dim:], frames)
     return near + far, cosine, deep_cosine
 
 
@@ -93,9 +93,9 @@ def main():
     device = torch.device('cuda')
     args.output.mkdir(parents=True, exist_ok=True)
     frontend = Frontend().to(device)
-    frontend.load_state_dict(torch.load(args.features / 'frontend.pt', map_location=device))
+    frontend.load_state_dict(torch.load(args.features / 'frontend.pt', map_location=device)['frontend'])
     # FLARE's encoder, frozen: gradients pass through it to the front end, none of its weights change.
-    flare = FlareStack(range(FLARE_DEPTH)).to(device)
+    flare = FlareStack(range(FLARE_DEPTH), frozen=True).to(device)
     flare.load_flare(torch.load(args.features / 'encoder.pt', map_location=device))
     optimizer = torch.optim.AdamW(frontend.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=0.01)
     dev_shards = [str(Path(shard).resolve()) for shard in args.dev]

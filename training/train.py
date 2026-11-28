@@ -19,12 +19,11 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from backend.word_errors import corpus_wer, score
 from training.data import FeatureBatches, restore, time_mask
-from training.model import FLARE_DEPTH, FlareStack, LipReader
+from training.model import FLARE_DEPTH, LipReader
 from training.text import Vocabulary
 
 
@@ -47,7 +46,7 @@ def evaluate(model, loader, vocabulary, device, limit: int) -> dict:
     rows, losses, clips = [], [], 0
     for front, frames, tokens, token_counts, teacher, texts in loader:
         features, frames = restore(front.to(device)), frames.to(device)
-        flare = restore(teacher.to(device)) if model.flare.whole else None
+        flare = restore(teacher.to(device)) if model.flare.frozen else None
         with torch.autocast('cuda', torch.bfloat16):
             loss = model(features, frames, tokens.to(device), token_counts.to(device), teacher=flare)[0]
             predictions = model.greedy(features, frames, flare=flare)
@@ -63,7 +62,7 @@ def evaluate(model, loader, vocabulary, device, limit: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--features', type=Path, required=True,
-                        help='Folder extract_features.py wrote: one sub-folder per clip shard, and frontend.pt.')
+                        help='Folder extract_features.py wrote: one sub-folder per clip shard, frontend.pt and encoder.pt.')
     parser.add_argument('--train', nargs='+', required=True,
                         help='Quoted glob patterns of the sub-folders to train on, e.g. "avyt-talking-*".')
     parser.add_argument('--dev', nargs='+', required=True, help='Names of the sub-folders held out for dev WER.')
@@ -79,10 +78,10 @@ def main():
                         help='Weight of the loss for reproducing FLARE\'s encoder features, against the text losses.')
     parser.add_argument('--workers', type=int, default=12)
     parser.add_argument('--keep-layers', type=int, nargs='+', default=list(range(FLARE_DEPTH)),
-                        help='Which of FLARE\'s 18 encoder layers the model keeps (17M parameters each). With all of '
-                             'them, the default, the encoder stays as it is and only the text side is trained.')
+                        help='Which of FLARE\'s 18 encoder layers the model keeps (17M parameters each). Dropping any needs --init.')
     parser.add_argument('--init', type=Path,
-                        help='Checkpoint whose text side starts a new run: the first stage\'s, when layers are dropped.')
+                        help='First-stage checkpoint whose text side starts the second stage. Without it only the text side '
+                             'is trained, on FLARE\'s frozen encoder; with it the kept FLARE layers are trained too.')
     parser.add_argument('--dim', type=int, default=256)
     parser.add_argument('--layers', type=int, default=12, help='Layers of the small Conformer on top.')
     parser.add_argument('--dev-clips', type=int, default=1500)
@@ -93,18 +92,13 @@ def main():
     device = torch.device('cuda')
     args.output.mkdir(parents=True, exist_ok=True)
     vocabulary = Vocabulary(args.vocabulary)
-    model = LipReader(vocabulary.size, keep=args.keep_layers, dim=args.dim, layers=args.layers).to(device)
-    # The front end is FLARE's and stays as it is; training never runs it, but the checkpoint must hold it.
-    model.frontend.load_state_dict(torch.load(args.features / 'frontend.pt', map_location=device))
-    flare_weights = torch.load(args.features / 'encoder.pt', map_location=device)
-    model.flare.load_flare(flare_weights)
-    reference = None
-    if not model.flare.whole:
-        # FLARE's whole encoder runs beside the cut one (no gradients): each kept layer learns from
-        # FLARE's layer at the same place.
-        reference = FlareStack(range(FLARE_DEPTH)).to(device)
-        reference.load_flare(flare_weights)
-    del flare_weights
+    # The front end that made the stored features. It stays as it is and training never runs it, but the checkpoint holds it.
+    front_end = torch.load(args.features / 'frontend.pt', map_location=device)
+    # Without --init this is the first stage: FLARE's encoder stays frozen and only the text side is trained.
+    model = LipReader(vocabulary.size, keep=args.keep_layers, frozen=args.init is None, dim=args.dim, layers=args.layers,
+                      resolution=front_end['resolution']).to(device)
+    model.frontend.load_state_dict(front_end['frontend'])
+    model.flare.load_flare(torch.load(args.features / 'encoder.pt', map_location=device))
     if args.init:
         text_side = {name: value for name, value in torch.load(args.init, map_location=device, weights_only=False)['model'].items()
                      if not name.startswith(('frontend.', 'flare.'))}
@@ -144,7 +138,7 @@ def main():
     def checkpoint_state():
         return {'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'state': state,
                 'config': {'keep': model.flare.keep, 'dim': args.dim, 'layers': args.layers,
-                           'vocab_size': vocabulary.size}}
+                           'vocab_size': vocabulary.size, 'resolution': model.resolution}}
 
     def check():
         """Dev WER and a checkpoint. A pass over thousands of hours is too long to wait for either."""
@@ -182,19 +176,11 @@ def main():
             lr = learning_rate(state['hours_seen'], total_hours, warmup_hours, args.lr)
             for group in optimizer.param_groups:
                 group['lr'] = lr
-            clean = restore(front.to(device, non_blocking=True))
-            wanted = restore(teacher.to(device, non_blocking=True))
+            features = time_mask(restore(front.to(device, non_blocking=True)), frames)
             with torch.autocast('cuda', torch.bfloat16):
-                if reference is not None:
-                    with torch.no_grad():
-                        padding = torch.arange(clean.shape[1], device=device)[None] >= frames.to(device)[:, None]
-                        every = reference(clean, padding)
-                        # The last target is FLARE's own stored output; the others come from its layers run here.
-                        wanted = [F.layer_norm(every[index].float(), clean.shape[-1:]) for index in model.flare.keep[:-1]] + [wanted]
-                        del every
                 loss, ctc, attention, copied = model(
-                    time_mask(clean, frames), frames.to(device), tokens.to(device), token_counts.to(device),
-                    teacher=wanted, teacher_weight=args.teacher_weight)
+                    features, frames.to(device), tokens.to(device), token_counts.to(device),
+                    teacher=restore(teacher.to(device, non_blocking=True)), teacher_weight=args.teacher_weight)
             optimizer.zero_grad(set_to_none=True)
             if torch.isfinite(loss):
                 loss.backward()

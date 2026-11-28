@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lipreader speed test</title>
+<style>
+:root { --bg: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --line: #e4e3df; --good: #0ca30c; --bad: #d03b3b; }
+@media (prefers-color-scheme: dark) { :root { --bg: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --line: #383835; } }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, sans-serif; }
+main { max-width: 640px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+p { color: var(--ink2); margin: 6px 0; font-size: 14px; }
+button { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--ink); color: var(--bg); margin: 12px 0; }
+button:disabled { opacity: .5; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; margin-top: 8px; }
+th, td { text-align: right; padding: 6px 0 6px 10px; border-bottom: 1px solid var(--line); }
+th:first-child, td:first-child { text-align: left; padding-left: 0; }
+th { color: var(--ink2); font-weight: 500; }
+#status, #verdict { font-weight: 600; color: var(--ink); }
+.ok { color: var(--good) !important; } .no { color: var(--bad) !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Lipreader speed test</h1>
+  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once, so use Wi-Fi, keep the screen on and leave this tab in front. It takes a minute or two.</p>
+  <button id="go">Start</button>
+  <p id="status"></p>
+  <p id="verdict"></p>
+  <table id="numbers" hidden><tr><th>Step</th><th>Result</th></tr></table>
+</main>
+<script src="ort/ort.wasm.min.js"></script>
+<script>
+const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+const say = (text) => { document.getElementById('status').textContent = text; report({ progress: text }); };
+addEventListener('error', (event) => report({ progress: 'script error', error: String(event.message).slice(0, 300) }));
+addEventListener('unhandledrejection', (event) => report({ progress: 'rejection', error: String(event.reason).slice(0, 300) }));
+const row = (label, value) => {
+  const tr = document.createElement('tr');
+  [label, value].forEach((text) => { const td = document.createElement('td'); td.textContent = text; tr.append(td); });
+  document.getElementById('numbers').append(tr);
+};
+const median = (values) => values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)];
+
+async function download(file, label) {
+  const response = await fetch(file);
+  if (!response.ok) throw new Error(`${file}: ${response.status}`);
+  const total = Number(response.headers.get('Content-Length'));
+  const bytes = new Uint8Array(total);
+  const reader = response.body.getReader();
+  let done = 0, shown = -1;
+  for (;;) {
+    const part = await reader.read();
+    if (part.done) break;
+    bytes.set(part.value, done);
+    done += part.value.length;
+    const percent = Math.floor(done / total * 10) * 10;
+    if (percent !== shown) { shown = percent; document.getElementById('status').textContent = `Downloading ${label}: ${percent}%`; }
+  }
+  return bytes;
+}
+
+async function main() {
+  const button = document.getElementById('go');
+  button.disabled = true;
+  ort.env.wasm.wasmPaths = new URL('ort/', location.href).href;
+  // Several CPU threads need an isolated page, which the server's headers ask for.
+  const wanted = Number(new URLSearchParams(location.search).get('threads')) || 4;
+  const threads = self.crossOriginIsolated ? Math.min(wanted, navigator.hardwareConcurrency || 1) : 1;
+  ort.env.wasm.numThreads = threads;
+  const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads };
+  const options = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
+  document.getElementById('numbers').hidden = false;
+  try {
+    const size = (await (await fetch('model/export.json')).json()).resolution;
+    let start = performance.now();
+    let encoderBytes = await download('model/encoder-int8.ort', 'the model');
+    const decoderBytes = await download('model/decoder.onnx', 'the decoder');
+    result.download_s = +((performance.now() - start) / 1000).toFixed(1);
+    result.megabytes = Math.round((encoderBytes.length + decoderBytes.length) / 1e6);
+    row('Download', `${result.megabytes} MB in ${result.download_s} s`);
+    say('Loading the model…');
+    start = performance.now();
+    // The file is already optimized and in the runtime's own format, so its weights are used in place, not copied.
+    const encoder = await ort.InferenceSession.create(encoderBytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled',
+      extra: { session: { use_ort_model_bytes_directly: '1', use_ort_model_bytes_for_initializers: '1' } } });
+    encoderBytes = null;   // The runtime has its own copy now.
+    const decoder = await ort.InferenceSession.create(decoderBytes, options);
+    result.load_s = +((performance.now() - start) / 1000).toFixed(1);
+    row('Load', `${result.load_s} s`);
+    say('Reading 4 seconds of video, four times…');
+    const seconds = 4, frames = seconds * 25;
+    const video = new Float32Array(frames * size * size);
+    for (let i = 0; i < video.length; i += 1) video[i] = Math.random() * 2 - 1;
+    const feeds = { video: new ort.Tensor('float32', video, [1, frames, size, size]) };
+    let outputs = await encoder.run(feeds);
+    const times = [];
+    for (let i = 0; i < 3; i += 1) { start = performance.now(); outputs = await encoder.run(feeds); times.push((performance.now() - start) / seconds); }
+    result.encoder_ms_per_video_second = Math.round(median(times));
+    row(`Reading the lips (${threads} CPU thread${threads > 1 ? 's' : ''})`, `${result.encoder_ms_per_video_second} ms per second of video`);
+    say('Writing the words…');
+    // One decoder call per word piece, each with every piece so far; speech is about 3 pieces a second.
+    start = performance.now();
+    for (let step = 1; step <= seconds * 3; step += 1) {
+      const tokens = new ort.Tensor('int64', BigInt64Array.from({ length: step }, () => 5n), [1, step]);
+      await decoder.run({ states: outputs.states, tokens });
+    }
+    result.decoder_ms_per_video_second = Math.round((performance.now() - start) / seconds);
+    row('Writing the words', `${result.decoder_ms_per_video_second} ms per second of video`);
+    const total = result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
+    result.total_ms_per_video_second = total;
+    if (performance.memory) result.js_heap_mb = Math.round(performance.memory.usedJSHeapSize / 1e6);
+    const verdict = document.getElementById('verdict');
+    verdict.textContent = total < 1000 ? `Fast enough: ${(1000 / total).toFixed(1)} times faster than real time.` : `Too slow: ${(total / 1000).toFixed(1)} seconds of work per second of video.`;
+    verdict.className = total < 1000 ? 'ok' : 'no';
+    say('Done. The numbers were sent back automatically.');
+  } catch (error) {
+    result.error = String(error).slice(0, 300);
+    say('It stopped with an error; the details were sent back.');
+  }
+  if (!(await report(result))) document.getElementById('status').textContent = 'Done, but the numbers could not be sent back. Please send a screenshot.';
+  button.disabled = false;
+}
+fetch('model/export.json').then((response) => response.json()).then((made) => {
+  document.getElementById('size').textContent = `about ${Math.round(made.megabytes['encoder-int8.ort'] + made.megabytes['decoder.onnx'])}`;
+}).catch(() => null);
+document.getElementById('go').onclick = main;
+if (new URLSearchParams(location.search).has('auto')) main();
+</script>
+</body>
+</html>

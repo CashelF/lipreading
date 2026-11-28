@@ -2,8 +2,9 @@
 """Run FLARE once over every clip and save what training needs. See docs/TRAINING.md.
 
 For each shard of mouth clips this writes a folder with, per video frame:
-  front.npy    FLARE's lip front-end output (the small model's input),
-  teacher.npy  FLARE's encoder output (the small model's target),
+  front.npy    the lip front end's output (the small model's input): FLARE's own, or with
+               --frontend a cheaper one's, computed from smaller frames,
+  teacher.npy  FLARE's encoder output at full frame size (the small model's target),
 both standardized per frame and stored as int8 (value x 24), plus index.json with each clip's
 key, transcript and frame count. Training then never touches video or FLARE, and a pass over
 the data costs a small fraction of the first one. Finished shards are skipped on a rerun.
@@ -25,6 +26,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from training.data import SCALE, prepare, quantize
 from training.flare_teacher import FlareEncoder
+from training.model import Frontend, shrink
 from training.shards import read_samples
 from training.video import decode_gray, frame_count
 
@@ -83,6 +85,9 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--frames-per-batch', type=int, default=9600)
     parser.add_argument('--max-frames', type=int, default=400)
+    parser.add_argument('--frontend', type=Path,
+                        help='Front end from train_frontend.py. Its features are stored as the input in place of FLARE\'s own, '
+                             'so the second stage trains the model behind the front end it will ship with.')
     parser.add_argument('--workers', type=int, default=8,
                         help='Each holds about 2 GB, and the main process about 3 GB for every shard in progress.')
     args = parser.parse_args()
@@ -99,7 +104,12 @@ def main():
         lambda module, inputs, output: captured.__setitem__('front', output.transpose(1, 2)))
     # Weights a trained model keeps or starts from, so training never needs FLARE itself.
     lip = flare.encoder.feature_extractor_video_lip
-    torch.save({name: value.cpu() for name, value in lip.resnet.state_dict().items()}, args.output / 'frontend.pt')
+    cheaper, front_end = None, {'frontend': {name: value.cpu() for name, value in lip.resnet.state_dict().items()}, 'resolution': 88}
+    if args.frontend:
+        front_end = torch.load(args.frontend, map_location='cpu')
+        cheaper = Frontend().to(device).eval()
+        cheaper.load_state_dict(front_end['frontend'])
+    torch.save(front_end, args.output / 'frontend.pt')
     parts = {'lip_proj': lip.proj, 'mix_norm': flare.encoder.layer_norm, 'mix_proj': flare.encoder.post_extract_proj,
              'layers': flare.encoder.encoder.layers}
     torch.save({f'{part}.{name}': value.float().cpu() for part, module in parts.items()
@@ -111,9 +121,12 @@ def main():
         store = pending.setdefault(number, {'clips': [], 'front': [], 'teacher': []})
         if batch is not None:
             keys, texts, frames, video = batch
-            with torch.autocast('cuda', torch.bfloat16):
-                teacher = flare(prepare(video.to(device), frames), frames)
-            front, teacher = quantize(captured.pop('front')), quantize(teacher)  # One copy off the GPU per batch.
+            with torch.autocast('cuda', torch.bfloat16), torch.no_grad():
+                normalized = prepare(video.to(device), frames)
+                teacher, front = flare(normalized, frames), captured.pop('front')
+                if cheaper is not None:
+                    front = cheaper(shrink(normalized, front_end['resolution']))
+            front, teacher = quantize(front), quantize(teacher)  # One copy off the GPU per batch.
             for row, count in enumerate(frames.tolist()):
                 store['clips'].append([keys[row], texts[row], count])
                 store['front'].append(front[row, :count])
