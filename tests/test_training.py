@@ -447,6 +447,13 @@ def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
     small_states = run('encoder-int8.ort', {'features': small_features})[0]
     assert close(small_features, features) > 0.95 and close(small_states, states) > 0.95
     assert not np.allclose(small_states, states.numpy(), atol=1e-6)
+    # The check file is a made-up clip followed by what the 8-bit graphs give for it, for a browser to compare with.
+    from training.export import CHECK_FRAMES
+    check = np.frombuffer((tmp_path / 'check.bin').read_bytes(), np.float32)
+    clip, wanted = check[:CHECK_FRAMES * 64 * 64].reshape(1, CHECK_FRAMES, 64, 64), check[CHECK_FRAMES * 64 * 64:].reshape(1, CHECK_FRAMES, -1)
+    assert wanted.shape[-1] == model.dim
+    again = run('encoder-int8.ort', {'features': run('frontend-int8.ort', {'video': clip})[0]})[0]
+    assert close(again, torch.from_numpy(wanted.copy())) > 0.999
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():
