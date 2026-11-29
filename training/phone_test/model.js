@@ -95,6 +95,15 @@ async function work({ base, threads }) {
   }
   result.matches_reference = +agreement.toFixed(4);
   if (!(agreement > 0.98)) throw new Error(`wrong output: it matches the reference only ${agreement.toFixed(3)} where 1 is identical`);
+  // The decoder too: from the reference states and a fixed start of a sentence it must give the export's scores.
+  const stored = check.slice(pixels, pixels + made.check_frames * width), expected = check.subarray(pixels + made.check_frames * width);
+  const recalled = (await memory.run({ states: new ort.Tensor('float32', stored, [1, made.check_frames, width]) })).memory;
+  const begun = new ort.Tensor('int64', BigInt64Array.from(made.check_tokens, BigInt), [1, made.check_tokens.length]);
+  const scores = await (await decoder.run({ memory: recalled, tokens: begun })).scores.getData();
+  let off = 0;
+  for (let i = 0; i < expected.length; i += 1) off = Math.max(off, Math.abs(scores[i] - expected[i]));
+  result.decoder_difference = +off.toFixed(4);
+  if (!(off < 0.05)) throw new Error(`wrong decoder output: its scores are off by up to ${off.toFixed(3)}`);
   postMessage({ ready: result });
   await told;
   say('Reading 4 seconds of video, four times…');
