@@ -136,6 +136,16 @@ Measured 2026-11-28 behind the stage-1 checkpoint, with nothing but the front en
 
 On 600 clips the last one scores 29.9% against 28.9% for FLARE's own. It reproduces FLARE's encoder output with a cosine similarity of 0.975 on the dev shards, was still improving slowly when its 600 hours ended, and costs 1.7 times less (301 ms against 508 ms per second of video on one CPU thread, in floats). The same weights at 64×64 without this training are unusable (58% dev WER against 24.5%, measured 2026-11-27 on an earlier checkpoint).
 
+**Smaller frames trade accuracy for time.** Each size below was trained the same way (600 video-hours of both sources), exported with 8-bit weights and scored on the 600 held-out clips; the time is the whole model in Chrome on four CPU threads of this machine, per second of video.
+
+| Frame size | Held-out WER, 600 clips | Whole model | Of which front end |
+| --- | --- | --- | --- |
+| 64×64 (the phone model) | 30.4% (29–32%) | 184 ms | 105 ms |
+| 48×48 | 32.1% (30–34%) | 151 ms | 75 ms |
+| 40×40 | 35.1% (33–37%) | 130 ms | 54 ms |
+
+So 48×48 buys 18% of the time for 1.7 points, and 40×40 costs too much. `data/train/exports/flare-18-res48` holds the 48×48 export for a phone that needs the time.
+
 **Fewer bits.** The export uses 8 bits. Plain rounding to fewer breaks the model: on that earlier checkpoint dev WER went from 28.7% at 8 bits to 30.9% at 6 bits (266 MB), 43% at 5 and 55% at 4.
 
 ## Watch
@@ -155,6 +165,8 @@ Open `http://<machine's Tailscale name>:8470` from any device on the tailnet. Th
 ```
 
 `vox2-test` speakers are not in `vox2-dev`. Its transcripts are machine-made, so read small differences with care. Reports hold error counts only.
+
+**Search width.** The decoder keeps `--beam` candidate sentences. On the 600 held-out clips the phone model in floats scores 31.3% keeping 1, 30.3% keeping 2, 30.0% keeping 3 and 29.9% keeping 5, so a phone should keep 3; more only costs time.
 
 ## Export for the browser
 
@@ -177,15 +189,22 @@ The export packages live in a folder of their own: the app runs from the model e
 - **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so the browser can use their weights in place. Create each session with `graphOptimizationLevel: 'disabled'` and the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'`, as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
 - **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
 
-Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the 355M model with the 64×64 front end and 8-bit weights, front end, encoder and greedy decoder together (on four threads the front end is 117 ms of it):
+Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the phone model: front end, encoder, and the decoder keeping 3 candidates.
 
-| CPU threads | Per second of video |
-| --- | --- |
-| 1 | 444 ms |
-| 2 | 258 ms |
-| 4 | 182 ms |
+| CPU threads | Per second of video | Front end | Encoder | Decoder |
+| --- | --- | --- | --- | --- |
+| 2 | 277 ms | 142 ms | 107 ms | 28 ms |
+| 4 | 184 ms | 105 ms | 62 ms | 17 ms |
+| 8 | 161 ms | 94 ms | 49 ms | 18 ms |
 
-In floats the same model takes 711 ms on one thread and 4 GB of memory, so the 8-bit file is the only one a phone can run.
+On one thread it takes about 440 ms; in floats 711 ms and 4 GB of memory, so the 8-bit files are the only ones a phone can run.
+
+**Why the front end gains so little from more threads.** Its depthwise convolutions run on one thread however many are available (39 ms for one of them at 100 frames, on one thread or four), and they are a third of the front end's time on four threads. Two rewrites were tried on 2026-11-28 and not kept:
+
+- The patch convolutions written as matrix products: 9% faster on one thread, no faster on four.
+- The depthwise convolutions in 8 bits, calibrated on dev clips: the front end 17% faster on four threads, but its features drift (cosine to the float front end 0.995, against 0.999 for the export as it is) and the export would need video to calibrate on.
+
+A phone's GPU runs convolutions in parallel by nature, which is why `frontend.onnx` exists.
 
 ## Phone test
 
@@ -197,7 +216,7 @@ systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PW
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. Last, if the browser offers a real GPU, it times the float front end there. It says whether the best combination was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. Last, if the browser offers a real GPU, it times the float front end there. The decoder is timed keeping 3 candidates, as a phone would run it. It says whether the best combination was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
 
 Measured 2026-11-28, the phone model, four CPU threads:
 
