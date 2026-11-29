@@ -1,6 +1,16 @@
 # Plan: a phone-sized lipreader
 
-Status (2026-11-28): **the training pipeline works end to end and its output runs in a browser.** It turns FLARE into a 355M-parameter model without the LLM: a 391 MB download that reads a second of video in 0.44 s on one CPU thread in Chrome. On 600 held-out clips it gets 30.4% of words wrong where FLARE gets 23.7% ([results](TRAINING.md#results-so-far)). An Android phone runs it in memory at 0.86 s per second of video on four threads, just faster than real time. Open: more speed on the phone, an iPhone, and the 6.7-point gap. Nothing here is in the live app.
+Status (2026-11-28): **the training pipeline works end to end and its output runs in a browser.** It turns FLARE into a 355M-parameter model without the LLM: a 391 MB download that reads a second of video in 0.44 s on one CPU thread in Chrome. On 600 held-out clips it gets 30.4% of words wrong where FLARE gets 23.7% ([results](TRAINING.md#results-so-far)). An Android phone runs it in memory at 0.86 s per second of video on four threads, just faster than real time. Open: more room on the phone, an iPhone, and the 6.7-point gap. Nothing here is in the live app.
+
+**What "usable" means here, and where it stands** (bar set 2026-11-28, since none was given):
+
+| Requirement | Status |
+| --- | --- |
+| The whole pipeline trains from public clips on one GPU | Met: about 8 GPU-hours for 2,400 hours of video (`training/run_pilot.sh`) |
+| Its output loads in a phone browser without running out of memory | Met on an Android phone with 8 GB; not tested on an iPhone |
+| Faster than real time on a phone's CPU | Met, barely: 0.86 s per second of video on four threads of that phone |
+| Room to spare beside it for face tracking | Not met at 64×64 frames. The 48×48 export should take about 0.70 s on that phone (scaled from this desktop, not measured there) at 32.1% instead of 30.4%; the phone's GPU taking the front end is untested |
+| Accuracy | 30.4% against FLARE's 23.7%. Cashel chose on 2026-11-28 to stay at 2,400 hours of video for now |
 
 Goal: run lipreading in a phone browser in real time, with word accuracy equal to FLARE-LLM Large or slightly worse, measured on held-out video (see Phases).
 
@@ -32,7 +42,7 @@ All throughput numbers below come from this machine: an RTX PRO 6000 Blackwell (
 
 See [Is this machine enough?](#is-this-machine-enough) for run lengths and rental cost.
 
-**Browser compute (measured 2026-11-28):** the phone model, on the CPU through ONNX Runtime Web in Chrome on this desktop, needs 444 ms per second of video on one thread, 258 ms on two and 182 ms on four, and about 0.7 GB of memory ([details](TRAINING.md#export-for-the-browser)). An Android phone (8 cores, 8 GB or more) took 863 ms on four threads, 4.7 times slower than this desktop, and loaded the model in 13 s without running out of memory ([the phone test](TRAINING.md#phone-test)). Not measured: other thread counts on that phone, an iPhone, where the browser's memory limit is the risk, and a phone GPU (WebGPU), which the 8-bit file does not use.
+**Browser compute (measured 2026-11-28):** the phone model, on the CPU through ONNX Runtime Web in Chrome on this desktop, needs about 440 ms per second of video on one thread, 277 ms on two and 184 ms on four, and about 0.7 GB of memory ([details](TRAINING.md#export-for-the-browser)). An Android phone (8 cores, 8 GB or more) took 863 ms on four threads, 4.7 times slower than this desktop, and loaded the model in 13 s without running out of memory ([the phone test](TRAINING.md#phone-test)). Not measured: other thread counts on that phone, an iPhone, where the browser's memory limit is the risk, and a phone GPU (WebGPU), which the 8-bit file does not use.
 
 ## Is this machine enough?
 
@@ -104,6 +114,6 @@ Train at 2.5k, 5k and 10k hours and plot the curve. Mine more data from YouTube-
 1. **Baseline.** Score FLARE on public held-out video: WildVSR (5 hours of YouTube clips), the LRS3 test set, and speakers held out from Seamless Interaction. Webcam sentences recorded in the app ([EVALUATION.md](EVALUATION.md)) are an optional extra.
 2. **Pilot, about 2,400 hours, local (done 2026-11-28).** FLARE distilled on the AVYT and VoxCeleb2 mouth clips, which need no cropping or labelling ([TRAINING.md](TRAINING.md)). All 18 of FLARE's encoder layers with a small text side work (28.9% on 600 held-out clips against FLARE's 23.7%); smaller encoders do not, whether trained from scratch (40M, 146M) or cut down from FLARE's layers (250M: 43.5% where all 18 score 34.5%).
 3. **Make it fit a browser (done 2026-11-28).** A front end that reads 64×64 frames (1 point), 8-bit weights (half a point, a quarter of the size and of the memory), and an export that Chrome runs faster than real time on one CPU thread. The result is the phone model: 391 MB, 30.4%.
-4. **Make it faster on a phone.** One Android phone runs it just faster than real time (0.86 s per second of video), which leaves nothing for face tracking. Untried, cheapest first: other thread counts (the phone test now times 2, 4 and 8); the front end on the phone's GPU (WebGPU) with the 8-bit layers left on the CPU; a 48×48 front end. Still to test: an iPhone. If memory is the limit there, the lever is 4-bit weights trained in (plain rounding to 4 bits breaks the model), not fewer layers.
+4. **Make it faster on a phone.** One Android phone runs it just faster than real time (0.86 s per second of video), which leaves nothing for face tracking. Measured on this desktop on 2026-11-28: a 48×48 front end takes 18% off the time for 1.7 points of accuracy, 40×40 costs 4.7 points, and two rewrites of the front end for the CPU did not pay ([details](TRAINING.md#export-for-the-browser)). Needs that phone again: other thread counts (the phone test times 2, 4 and 8) and the front end on its GPU (WebGPU) with the 8-bit layers left on the CPU, which would cost no accuracy. Still to test: an iPhone. If memory is the limit there, the lever is 4-bit weights trained in (plain rounding to 4 bits breaks the model), not fewer layers.
 5. **Close the gap to FLARE.** 5 of the 6.7 points come from replacing the LLM with a 26M text side. Tried without gain: training FLARE's layers along with the text side, and re-ranking with a small language model. A text side twice as wide gained 0.4 points, inside the noise (28.5% against 28.9%). Untried: more data. The text side has seen 2,400 hours; the published results above fall 4 to 5 points when data doubles at this scale. Decided 2026-11-28: stay at 2,400 hours for now. Add Seamless Interaction, then MultiVSR, and build the crop pipeline for them; the crops must match what FLARE's lip stream expects.
 6. **Into the app.** Face tracking in the browser (MediaPipe), the front end run once per frame and kept, the encoder and decoder rerun on the growing utterance, and the app's speech checks kept in front of it.

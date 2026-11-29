@@ -135,11 +135,16 @@ async function main() {
     [result.frontend_ms_per_video_second, seen] = await timed(frontend, feeds, 'features', seconds);
     [result.encoder_ms_per_video_second, read] = await timed(encoder, { features: seen.features }, 'states', seconds);
     say('Writing the words…');
-    // One decoder call per word piece, each with every piece so far; speech is about 3 pieces a second.
+    // One decoder call per word piece, each with every piece so far, for the 3 candidate sentences the search keeps
+    // (wider gains nothing); speech is about 3 pieces a second.
+    const beams = 3, one = await read.states.getData();
+    const kept = new Float32Array(beams * one.length);
+    for (let beam = 0; beam < beams; beam += 1) kept.set(one, beam * one.length);
+    const states = new ort.Tensor('float32', kept, [beams, ...read.states.dims.slice(1)]);
     start = performance.now();
     for (let step = 1; step <= seconds * 3; step += 1) {
-      const tokens = new ort.Tensor('int64', BigInt64Array.from({ length: step }, () => 5n), [1, step]);
-      await decoder.run({ states: read.states, tokens });
+      const tokens = new ort.Tensor('int64', BigInt64Array.from({ length: beams * step }, () => 5n), [beams, step]);
+      await decoder.run({ states, tokens });
     }
     result.decoder_ms_per_video_second = Math.round((performance.now() - start) / seconds);
     const afterFrontend = result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
