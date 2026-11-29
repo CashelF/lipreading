@@ -88,33 +88,26 @@ async function timed(session, feeds, output, seconds) {
   return [Math.round(median(times)), result];
 }
 
-// Two builds of the runtime: the published one, and one built from the same source with relaxed SIMD, whose
-// 8-bit products use the CPU's dot-product instructions. Browsers without relaxed SIMD get the published one.
-const relaxed = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 19, 1, 17, 0, 65, 1, 253, 15, 65, 2, 253, 15, 65, 3, 253, 15, 253, 147, 2, 11]));
-const builds = { fast: 'ort-wasm-relaxedsimd-threaded', published: 'ort-wasm-simd-threaded' };
-// One thread count and one build per page load, because the runtime fixes both when it starts. ?threads=N runs one turn.
+// One thread count per page load, because the runtime fixes it when it starts. ?threads=N runs one turn.
+// Four was the best of 2, 4, 6 and 8 on the first phone tested; its neighbours are still unmeasured.
 const query = new URLSearchParams(location.search);
 const cores = navigator.hardwareConcurrency || 1;
 const most = (count) => (self.crossOriginIsolated ? Math.min(count, cores) : 1);
-const best = relaxed && query.get('build') !== 'published' ? 'fast' : 'published';
-const plan = query.get('threads') ? [[most(Number(query.get('threads'))), best]]
-  : relaxed ? [[most(4), 'fast'], [most(4), 'published'], [most(6), 'fast']] : [[most(4), 'published'], [most(6), 'published']];
+const plan = query.get('threads') ? [most(Number(query.get('threads')))] : [...new Set([4, 5, 3].map(most))];
 const turn = Math.min(Number(query.get('turn')) || 0, plan.length - 1);
 const earlier = () => { try { return JSON.parse(sessionStorage.getItem('turns') || '[]'); } catch (error) { return []; } };
-const named = (threads, build) => `${threads} CPU thread${threads > 1 ? 's' : ''}, ${build} build`;
+const named = (threads) => `${threads} CPU thread${threads > 1 ? 's' : ''}`;
 
 async function main() {
   const button = document.getElementById('go');
   button.disabled = true;
-  const [threads, build] = plan[turn];
-  const base = new URL('ort/', location.href).href;
-  ort.env.wasm.wasmPaths = { mjs: `${base}${builds[build]}.mjs`, wasm: `${base}${builds[build]}.wasm` };
-  if (build === 'fast') ort.env.wasm.simd = 'relaxed';
+  const threads = plan[turn];
+  ort.env.wasm.wasmPaths = new URL('ort/', location.href).href;
   // Several CPU threads need an isolated page, which the server's headers ask for.
   ort.env.wasm.numThreads = threads;
-  const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads, build };
+  const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads };
   const done = turn ? earlier() : [];
-  for (const one of done) row(named(one.threads, one.build), `${one.total} ms per second of video`);
+  for (const one of done) row(named(one.threads), `${one.total} ms per second of video`);
   document.getElementById('numbers').hidden = false;
   try {
     const made = await (await fetch('model/export.json')).json();
@@ -180,20 +173,20 @@ async function main() {
     result.decoder_ms_per_video_second = Math.round((performance.now() - start) / seconds);
     result.total_ms_per_video_second = result.frontend_ms_per_video_second + result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
     if (performance.memory) result.js_heap_mb = Math.round(performance.memory.usedJSHeapSize / 1e6);
-    row(named(threads, build), `${result.total_ms_per_video_second} ms per second of video`);
-    done.push({ threads, build, total: result.total_ms_per_video_second });
+    row(named(threads), `${result.total_ms_per_video_second} ms per second of video`);
+    done.push({ threads, total: result.total_ms_per_video_second });
     try { sessionStorage.setItem('turns', JSON.stringify(done)); } catch (error) { /* The table then shows this turn only. */ }
     // Give the memory back before the next turn loads its own copy.
     for (const session of [frontend, encoder, decoder]) await session.release();
     if (turn + 1 < plan.length) {
       await report(result);
-      say(`Next: ${named(...plan[turn + 1])}…`);
+      say(`Next: ${named(plan[turn + 1])}…`);
       location.replace(`?auto&turn=${turn + 1}`);
       return;
     }
     const fastest = done.reduce((a, b) => (b.total < a.total ? b : a));
     const verdict = document.getElementById('verdict');
-    verdict.textContent = fastest.total < 1000 ? `Fast enough with ${named(fastest.threads, fastest.build)}: ${(1000 / fastest.total).toFixed(1)} times faster than real time.`
+    verdict.textContent = fastest.total < 1000 ? `Fast enough with ${named(fastest.threads)}: ${(1000 / fastest.total).toFixed(1)} times faster than real time.`
       : `Too slow: ${(fastest.total / 1000).toFixed(1)} seconds of work per second of video at best.`;
     verdict.className = fastest.total < 1000 ? 'ok' : 'no';
     say('Done. The numbers were sent back automatically.');
