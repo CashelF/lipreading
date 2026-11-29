@@ -439,8 +439,11 @@ def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
     assert np.allclose(got_features, features.numpy(), atol=2e-3)
     got_states, got_ctc = run('encoder.onnx', {'features': got_features})
     assert np.allclose(got_states, states.numpy(), atol=2e-3) and np.allclose(got_ctc, ctc.numpy(), atol=2e-3)
-    feeds = {'states': states.expand(2, -1, -1).numpy(), 'tokens': tokens.numpy()}
-    assert np.allclose(run('decoder.onnx', feeds)[0], scores.numpy(), atol=2e-3)
+    # The decoder reads a memory made once from the clip's states, for however many candidates there are.
+    memory = run('memory.onnx', {'states': states.numpy()})[0]
+    assert np.allclose(run('decoder.onnx', {'memory': memory, 'tokens': tokens.numpy()})[0], scores.numpy(), atol=2e-3)
+    assert np.allclose(run('decoder.onnx', {'memory': memory, 'tokens': tokens[:1, :4].numpy()})[0],
+                       model.decode_step(tokens[:1, :4], states, padding)[:, -1].log_softmax(-1).detach().numpy(), atol=2e-3)
     # 8-bit weights give nearly the same features and states, not the same.
     close = lambda a, b: float(torch.nn.functional.cosine_similarity(torch.from_numpy(a), b, dim=-1).mean())
     small_features = run('frontend-int8.ort', {'video': video.numpy()})[0]

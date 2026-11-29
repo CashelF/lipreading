@@ -27,6 +27,7 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     address, _ = served
     page = urllib.request.urlopen(address + '/?auto')
     assert b'Lipreader speed test' in page.read()
+    assert b'importScripts' in urllib.request.urlopen(address + '/model.js').read()  # The worker the page runs the model in.
     # Without these two headers a browser gives the page one CPU thread.
     assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
     assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'

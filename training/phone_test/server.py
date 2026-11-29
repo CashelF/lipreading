@@ -26,6 +26,8 @@ def handler(model: Path, runtime: Path):
             parts = path.split('?')[0].strip('/').split('/')
             if parts in ([''], ['index.html']):
                 return str(HERE / 'index.html')
+            if parts == ['model.js']:  # The worker the page runs the model in.
+                return str(HERE / 'model.js')
             # One file name inside one of the two folders; anything else is not found.
             if len(parts) == 2 and parts[0] in folders and parts[1] not in ('', '.', '..'):
                 return str(folders[parts[0]] / parts[1])
