@@ -425,7 +425,7 @@ def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
     words = Vocabulary(vocabulary)
     torch.manual_seed(0)
     model = LipReader(words.size, **TINY, resolution=64).eval()
-    sizes = export(model, tmp_path)
+    sizes = export(model, tmp_path, [torch.randn(1, frames, 64, 64).numpy() for frames in (20, 33, 26, 41)])
     assert sizes['encoder-int8.ort'] < 0.5 * sizes['encoder.onnx'] and sizes['frontend-int8.ort'] < 0.5 * sizes['frontend.onnx']
     # 47 frames, 2 beams and 7 tokens: none of them what the export's example used.
     video, tokens = torch.randn(1, 47, 64, 64), torch.randint(1, words.size, (2, 7))

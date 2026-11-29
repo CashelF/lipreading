@@ -10,7 +10,9 @@ Writes into ``--output``:
   (1, T, V), in floats. The reference; four times too large for a phone;
 - ``frontend-int8.ort`` and ``encoder-int8.ort``: the same two with every weight matrix stored and
   multiplied as 8-bit integers, in ONNX Runtime's own format, which the browser reads in place
-  instead of copying each weight. What a phone's CPU runs;
+  instead of copying each weight. What a phone's CPU runs. The front end's depthwise
+  convolutions are 8-bit too, with value ranges measured on the ``--calibration`` clips: in
+  floats a browser runs them on one thread however many it has;
 - ``decoder.onnx``: states and the tokens so far to the next token's log-probabilities;
 - ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
 
@@ -91,10 +93,20 @@ class DecoderForExport(nn.Module):
         return self.model.decode_step(tokens, states, padding)[:, -1].log_softmax(-1)
 
 
-def export(model: LipReader, output: Path) -> dict:
-    """Write the five graphs; returns each file's size in MB."""
+def export(model: LipReader, output: Path, calibration: list) -> dict:
+    """Write the five graphs; returns each file's size in MB. ``calibration``: normalized clips
+    (1, T, R, R) at the front end's frame size, as arrays, from video like the model will see."""
+    import onnx
     import onnxruntime
-    from onnxruntime.quantization import QuantType, quantize_dynamic
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_dynamic, quantize_static
+
+    class Clips(CalibrationDataReader):
+        def __init__(self):
+            self.left = iter(calibration)
+
+        def get_next(self):
+            clip = next(self.left, None)
+            return None if clip is None else {'video': clip}
 
     output.mkdir(parents=True, exist_ok=True)
     model = model.cpu().float().eval()
@@ -121,20 +133,30 @@ def export(model: LipReader, output: Path) -> dict:
     finally:
         for module in attentions:
             del module.forward  # Back to the class's own.
-    for name in ('frontend', 'encoder'):
+    # The front end's depthwise convolutions, in 8 bits with fixed value ranges. In floats the browser
+    # runtime gives them one thread whatever it has; in 8 bits it spreads them over all of them.
+    depthwise = [node.name for node in onnx.load(output / 'frontend.onnx').graph.node
+                 if node.op_type == 'Conv' and any(attribute.name == 'group' and attribute.i > 1 for attribute in node.attribute)]
+    calibrated = output / 'frontend-calibrated.onnx'
+    quantize_static(output / 'frontend.onnx', calibrated, Clips(), quant_format=QuantFormat.QDQ, op_types_to_quantize=['Conv'],
+                    nodes_to_quantize=depthwise, per_channel=True, activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QInt8, extra_options={'ActivationSymmetric': False, 'WeightSymmetric': True})
+    for name, source in (('frontend', calibrated), ('encoder', output / 'encoder.onnx')):
         rounded = output / f'{name}-int8.onnx'
-        # Only products with a stored weight matrix become 8-bit; convolutions and attention's
-        # products of two activations stay float.
-        quantize_dynamic(output / f'{name}.onnx', rounded, op_types_to_quantize=['MatMul'], weight_type=QuantType.QInt8)
+        # Every product with a stored weight matrix becomes 8-bit; the other convolutions and
+        # attention's products of two activations stay float.
+        quantize_dynamic(source, rounded, op_types_to_quantize=['MatMul'], weight_type=QuantType.QInt8)
         # Saved already optimized, in the runtime's own format: the browser then needs
-        # graphOptimizationLevel 'disabled' and the session entries use_ort_model_bytes_directly and
-        # use_ort_model_bytes_for_initializers set to '1' (a third less memory).
+        # graphOptimizationLevel 'disabled' and, for the encoder, the session entries
+        # use_ort_model_bytes_directly and use_ort_model_bytes_for_initializers set to '1' (a third
+        # less memory). The front end is small and its 8-bit convolutions do not load that way.
         options = onnxruntime.SessionOptions()
         options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
         options.optimized_model_filepath = str(output / f'{name}-int8.ort')
         options.add_session_config_entry('session.save_model_format', 'ORT')
         onnxruntime.InferenceSession(str(rounded), options, providers=['CPUExecutionProvider'])
         rounded.unlink()
+    calibrated.unlink()
     names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'decoder.onnx')
     return {name: round((output / name).stat().st_size / 1e6, 1) for name in names}
 
@@ -152,22 +174,35 @@ def main():
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--frontend', type=Path, help='Front end from train_frontend.py to export in place of the checkpoint\'s.')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--vocabulary', type=Path, help='With --shards: score the exported encoders on held-out clips.')
-    parser.add_argument('--shards', type=Path, nargs='+')
+    parser.add_argument('--calibration', type=Path, nargs='+', required=True,
+                        help='Clip shards the front end was trained on (the dev shards do): 64 of their clips set the '
+                             'value ranges of its 8-bit convolutions. Not the held-out shards.')
+    parser.add_argument('--vocabulary', type=Path, required=True)
+    parser.add_argument('--shards', type=Path, nargs='+', help='Held-out clip shards: score the exported graphs on them.')
     parser.add_argument('--beam', type=int, default=5)
     parser.add_argument('--limit', type=int, default=120)
     args = parser.parse_args()
 
     from training.evaluate import load
 
+    from training.data import ClipBatches, prepare
+
     model = load(args.checkpoint, torch.device('cpu'), args.frontend)
-    report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution,
-              'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1), 'megabytes': export(model, args.output)}
+    calibration = []
+    for shard in args.calibration:  # The same number of clips from each source.
+        clips = ClipBatches([shard], args.vocabulary, frames_per_batch=3000, shuffle=True, seed=1, pool=200)
+        for video, frames, _, _ in clips:
+            small = shrink(prepare(video, frames), model.resolution)
+            calibration += [small[index:index + 1, :frames[index]].numpy() for index in range(len(frames))]
+            if len(calibration) >= 64 * (args.calibration.index(shard) + 1) // len(args.calibration):
+                break
+    report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution, 'calibration_clips': len(calibration),
+              'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1),
+              'megabytes': export(model, args.output, calibration)}
     if args.shards:
         from torch.utils.data import DataLoader
 
         from backend.word_errors import bootstrap_interval, corpus_wer, score
-        from training.data import ClipBatches, prepare
         from training.text import Vocabulary
 
         # The search runs on the GPU: Torch's CPU CTC loss is not safe with several threads (docs/TRAINING.md).

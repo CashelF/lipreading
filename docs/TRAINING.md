@@ -53,18 +53,18 @@ Measured 2026-11-28. Held-out WER is on VoxCeleb2 speakers that nothing here tra
 | --- | --- | --- | --- | --- |
 | FLARE with its 7B LLM, lip stream only, beam 30 | 7.6B parameters | 23.7% (22–26%) | 29.5% (25–34%) | — |
 | Stage 1: FLARE's whole encoder + text side | 355M | 28.9% (27–31%) | 34.5% (31–39%) | 28.8% |
-| **The phone model:** stage 1 with the [64×64 front end](#a-cheaper-front-end), [exported](#export-for-the-browser) with 8-bit weights | 355M, 391 MB to download | 30.4% (29–32%) | — | — |
+| **The phone model:** stage 1 with the [64×64 front end](#a-cheaper-front-end), [exported](#export-for-the-browser) with 8-bit weights | 355M, 391 MB to download | 30.6% (29–32%) | — | — |
 | The same in 32-bit floats | 355M, 1.4 GB | 29.9% (28–32%) | 36.0% (32–40%) | — |
 | Stage 2, 12 layers kept (0 1 5 6 7 9 11 12 13 14 15 17) | 250M | — | 43.5% (40–48%) | 38.6% |
 | Stage 2, 9 layers kept (0 6 7 9 11 12 13 15 17) | 198M | — | 51.4% (47–56%) | 47.9% |
 
 - **Taking out the language model costs about 5 points.** 28.9% against 23.7% on the same 600 clips is 22% more errors, in a model 20 times smaller. The FLARE paper reports the same relative gap between its own small decoder and the LLM (15.9% against 13.2% on LRS3).
-- **The 64×64 front end costs 1 point and 8-bit weights half a point**, so the phone model is 6.7 points behind FLARE.
+- **The 64×64 front end costs 1 point and 8-bit arithmetic 0.7**, so the phone model is 6.9 points behind FLARE.
 - **Dropping layers costs accuracy and saves little.** After a full 2,400-hour stage 2, 12 of the 18 layers score 43.5% where all 18 score 34.5%, and 9 score 51.4%. A layer is 17M parameters but about 3% of the compute.
 - **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. On the GPU the front end is 63% of the encoder side.
 - **8-bit weights are required in a browser.** They run faster than floats (444 ms against 711 ms per second of video on one thread) and need 0.7 GB of memory where floats need 4 GB.
-- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.44 s on one CPU thread of this desktop and 0.18 s on four ([measured in Chrome](#export-for-the-browser)).
-- **On a real phone it fits and is just faster than real time:** 0.86 s per second of video on four threads of an Android phone ([the phone test](#phone-test)). That leaves no room for face tracking beside it, so speed on the phone is the next thing to improve.
+- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.16 s on four CPU threads of this desktop ([measured in Chrome](#export-for-the-browser)).
+- **On a real phone it fits and is just faster than real time:** 0.94 s per second of video on four threads of an Android phone, half of it front end and half encoder ([the phone test](#phone-test)). That leaves no room for face tracking beside it, so speed on the phone is the next thing to improve.
 
 ## Extract features
 
@@ -140,11 +140,11 @@ On 600 clips the last one scores 29.9% against 28.9% for FLARE's own. It reprodu
 
 | Frame size | Held-out WER, 600 clips | Whole model | Of which front end |
 | --- | --- | --- | --- |
-| 64×64 (the phone model) | 30.4% (29–32%) | 184 ms | 105 ms |
-| 48×48 | 32.1% (30–34%) | 151 ms | 75 ms |
-| 40×40 | 35.1% (33–37%) | 130 ms | 54 ms |
+| 64×64 (the phone model) | 30.6% (29–32%) | 155 ms | 73 ms |
+| 48×48 | 32.0% (30–34%) | 136 ms | 51 ms |
+| 40×40, before the front end's convolutions went 8-bit | 35.1% (33–37%) | 130 ms | 54 ms |
 
-So 48×48 buys 18% of the time for 1.7 points, and 40×40 costs too much. `data/train/exports/flare-18-res48` holds the 48×48 export for a phone that needs the time.
+So 48×48 buys 12% of the time for 1.4 points, and 40×40 costs too much. `data/train/exports/flare-18-res48` holds the 48×48 export for a phone that needs the time.
 
 **Fewer bits.** The export uses 8 bits. Plain rounding to fewer breaks the model: on that earlier checkpoint dev WER went from 28.7% at 8 bits to 30.9% at 6 bits (266 MB), 43% at 5 and 55% at 4.
 
@@ -175,8 +175,9 @@ Open `http://<machine's Tailscale name>:8470` from any device on the tailnet. Th
   onnx==1.16.2 onnxruntime==1.19.2 protobuf==5.28.3 flatbuffers==25.12.19
 PYTHONPATH=data/train/onnx-tools .venv-model/bin/python training/export.py \
   --checkpoint data/train/runs/flare-18/best.pt --frontend data/train/frontends/res64/frontend.pt \
-  --output data/train/exports/flare-18-res64 \
-  --vocabulary data/train/vocabulary/unigram1000.model --shards data/train/avyt/vox2/vox2-test-000000.tar
+  --output data/train/exports/flare-18-res64 --vocabulary data/train/vocabulary/unigram1000.model \
+  --calibration data/train/lips/avyt-talking-000000.tar data/train/avyt/vox2/vox2-dev-000000.tar \
+  --shards data/train/avyt/vox2/vox2-test-000000.tar
 ```
 
 The export packages live in a folder of their own: the app runs from the model environment, and nothing is added to its pinned packages.
@@ -185,26 +186,21 @@ The export packages live in a folder of their own: the app runs from the model e
 - **`frontend.onnx`** (57 MB): the front end in floats, for a browser GPU (WebGPU). It is over half of the CPU's work and all convolutions, so it is the part worth moving.
 - **`decoder.onnx`** (28 MB): states and the tokens so far to the next token's scores.
 - **`encoder.onnx`** (1.3 GB): the float reference the 8-bit encoder is checked against. Not for a phone.
-- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.4%.
-- **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so the browser can use their weights in place. Create each session with `graphOptimizationLevel: 'disabled'` and the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'`, as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
+- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.6%.
+- **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so the browser can use their weights in place. Create each session with `graphOptimizationLevel: 'disabled'` and, for the encoder, the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'` (the front end is small, and its 8-bit convolutions do not load that way), as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
 - **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
 
 Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the phone model: front end, encoder, and the decoder keeping 3 candidates.
 
 | CPU threads | Per second of video | Front end | Encoder | Decoder |
 | --- | --- | --- | --- | --- |
-| 2 | 277 ms | 142 ms | 107 ms | 28 ms |
-| 4 | 184 ms | 105 ms | 62 ms | 17 ms |
-| 8 | 161 ms | 94 ms | 49 ms | 18 ms |
+| 2 | 259 ms | 122 ms | 109 ms | 28 ms |
+| 4 | 155 ms | 73 ms | 61 ms | 21 ms |
+| 8 | 152 ms | 85 ms | 50 ms | 17 ms |
 
 On one thread it takes about 440 ms; in floats 711 ms and 4 GB of memory, so the 8-bit files are the only ones a phone can run.
 
-**Why the front end gains so little from more threads.** Its depthwise convolutions run on one thread however many are available (39 ms for one of them at 100 frames, on one thread or four), and they are a third of the front end's time on four threads. Two rewrites were tried on 2026-11-28 and not kept:
-
-- The patch convolutions written as matrix products: 9% faster on one thread, no faster on four.
-- The depthwise convolutions in 8 bits, calibrated on dev clips: the front end 17% faster on four threads, but its features drift (cosine to the float front end 0.995, against 0.999 for the export as it is) and the export would need video to calibrate on.
-
-A phone's GPU runs convolutions in parallel by nature, which is why `frontend.onnx` exists.
+**The front end's depthwise convolutions are 8-bit too.** In floats the browser runtime runs them on one thread however many are available (39 ms for one of them at 100 frames, on one thread or four), which made them a third of the front end's time on four threads. In 8 bits it spreads them over the threads: the front end went from 105 ms to 73 ms per second of video on four threads, for 30.6% against 30.4% on the 600 held-out clips. Their value ranges are fixed at export from 64 clips of the `--calibration` shards, so those must be video like the model will see and must not be the held-out shards. Tried and not kept: the patch convolutions written as matrix products (9% faster on one thread, no faster on four).
 
 ## Phone test
 
@@ -218,14 +214,18 @@ tailscale serve --bg --https=8453 http://127.0.0.1:8471
 
 Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. Last, if the browser offers a real GPU, it times the float front end there. The decoder is timed keeping 3 candidates, as a phone would run it. It says whether the best combination was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
 
-Measured 2026-11-28, the phone model, four CPU threads:
+Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), per second of video, with the export as it was before the front end's convolutions went 8-bit:
 
-| Device | Per second of video | Loading the model |
-| --- | --- | --- |
-| An Android phone: Chrome 158, 8 cores, 8 GB of memory or more | 863 ms | 13 s |
-| This desktop: Chrome 154 | 182 ms | 0.8 s |
+| CPU threads | Whole model | Front end | Encoder | Decoder |
+| --- | --- | --- | --- | --- |
+| 2 | 1,629 ms | 697 ms | 818 ms | 114 ms |
+| 4 | 935 ms | 435 ms | 430 ms | 70 ms |
+| 8 | 2,633 ms | 741 ms | 1,567 ms | 325 ms |
 
-The phone ran it without running out of memory and is 4.7 times slower than the desktop. That run was before the page tried other thread counts or the GPU. Not measured: an iPhone.
+- **Four threads is the setting for that phone.** Eight brings in its slow cores and is nearly three times worse.
+- **Its GPU ran the float front end in 299 ms** against 435 ms on four CPU threads, so with the rest on the CPU the whole model would take about 800 ms. The 8-bit convolutions should bring the CPU front end to about the same (scaled from this desktop, not measured on the phone).
+- **The encoder is the phone's slow part:** 7 times slower than on this desktop where the front end is 4 times slower. Its time is 8-bit matrix products.
+- It loads in 3 to 8 s and did not run out of memory. An earlier run with a greedy decoder took 863 ms on four threads. Not measured: an iPhone.
 
 The GPU step has only been checked for correctness here: headless Chrome on this machine offers a software stand-in for a GPU, on which the front end gives the same features as on the CPU and takes 9.7 s per second of video. The page skips such stand-ins.
 
