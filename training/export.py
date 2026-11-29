@@ -13,8 +13,9 @@ Writes into ``--output``:
   phone's CPU runs. The front end's depthwise convolutions are 8-bit too, with value ranges
   measured on the ``--calibration`` clips: in floats a browser runs them on one thread however
   many it has;
-- ``check.bin``: a made-up clip and what the 8-bit graphs give for it here, so a browser can
-  check that it computes the same before anyone trusts its timings;
+- ``check.bin``: a made-up clip, what the 8-bit graphs give for it here, and what the decoder then
+  gives for a fixed start of a sentence, so a browser can check that it computes the same
+  before anyone trusts its timings;
 - ``memory.onnx``: a clip's states to what the decoder reads of them, once per clip;
 - ``decoder.onnx``: that memory and the tokens so far to the next token's log-probabilities;
 - ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
@@ -42,6 +43,7 @@ from training.model import Frontend, LipReader, positions, shrink
 
 OPSET = 17
 CHECK_FRAMES = 50
+CHECK_TOKENS = (5, 7)
 
 
 def attention_for_export(module: nn.MultiheadAttention, query, key, value, attn_mask=None, **_):
@@ -200,11 +202,15 @@ def export(model: LipReader, output: Path, calibration: list) -> dict:
         onnxruntime.InferenceSession(str(rounded), options, providers=['CPUExecutionProvider'])
         rounded.unlink()
     calibrated.unlink()
-    # A made-up clip and the 8-bit graphs' answer for it: float32 video (1, CHECK_FRAMES, R, R), then states (1, CHECK_FRAMES, D).
+    # A made-up clip and the graphs' answers for it, all float32: video (1, CHECK_FRAMES, R, R), the 8-bit graphs'
+    # states (1, CHECK_FRAMES, D), then the decoder's scores (V) for CHECK_TOKENS after the sentence marker.
     video = np.random.default_rng(0).standard_normal((1, CHECK_FRAMES, model.resolution, model.resolution)).astype(np.float32)
     features = session(output / 'frontend-int8.ort', 1, as_saved=True).run(None, {'video': video})[0]
     states = session(output / 'encoder-int8.ort', 1, as_saved=True).run(None, {'features': features})[0]
-    (output / 'check.bin').write_bytes(video.tobytes() + states.astype(np.float32).tobytes())
+    memory = session(output / 'memory.onnx', 1).run(None, {'states': states})[0]
+    tokens = np.array([[model.sos_eos, *CHECK_TOKENS]], np.int64)
+    scores = session(output / 'decoder.onnx', 1).run(None, {'memory': memory, 'tokens': tokens})[0]
+    (output / 'check.bin').write_bytes(video.tobytes() + states.astype(np.float32).tobytes() + scores.astype(np.float32).tobytes())
     names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx')
     return {name: round((output / name).stat().st_size / 1e6, 1) for name in names}
 
@@ -248,7 +254,7 @@ def main():
             if len(calibration) >= 64 * (args.calibration.index(shard) + 1) // len(args.calibration):
                 break
     report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution, 'calibration_clips': len(calibration),
-              'check_frames': CHECK_FRAMES, 'state_width': model.dim,
+              'check_frames': CHECK_FRAMES, 'state_width': model.dim, 'check_tokens': [model.sos_eos, *CHECK_TOKENS],
               'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1),
               'megabytes': export(model, args.output, calibration)}
     if args.shards:

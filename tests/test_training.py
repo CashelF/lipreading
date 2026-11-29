@@ -451,12 +451,18 @@ def test_exported_graphs_match_the_model_at_other_lengths(tmp_path, vocabulary):
     assert close(small_features, features) > 0.95 and close(small_states, states) > 0.95
     assert not np.allclose(small_states, states.numpy(), atol=1e-6)
     # The check file is a made-up clip followed by what the 8-bit graphs give for it, for a browser to compare with.
-    from training.export import CHECK_FRAMES
+    from training.export import CHECK_FRAMES, CHECK_TOKENS
     check = np.frombuffer((tmp_path / 'check.bin').read_bytes(), np.float32)
-    clip, wanted = check[:CHECK_FRAMES * 64 * 64].reshape(1, CHECK_FRAMES, 64, 64), check[CHECK_FRAMES * 64 * 64:].reshape(1, CHECK_FRAMES, -1)
-    assert wanted.shape[-1] == model.dim
+    pixels, values = CHECK_FRAMES * 64 * 64, CHECK_FRAMES * model.dim
+    assert len(check) == pixels + values + words.size  # The clip, its states, and one score per vocabulary entry.
+    clip, wanted = check[:pixels].reshape(1, CHECK_FRAMES, 64, 64), check[pixels:pixels + values].reshape(1, CHECK_FRAMES, -1)
     again = run('encoder-int8.ort', {'features': run('frontend-int8.ort', {'video': clip})[0]})[0]
     assert close(again, torch.from_numpy(wanted.copy())) > 0.999
+    # ...and the decoder's scores for a fixed start of a sentence, which must be the model's own for those states.
+    start = torch.tensor([[model.sos_eos, *CHECK_TOKENS]])
+    with torch.no_grad():
+        expected = model.decode_step(start, torch.from_numpy(wanted.copy()), torch.zeros(1, CHECK_FRAMES, dtype=torch.bool))[:, -1].log_softmax(-1)
+    assert np.allclose(check[pixels + values:], expected[0].numpy(), atol=2e-3)
 
 
 def test_learning_rate_warms_up_then_decays_to_zero():
