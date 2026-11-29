@@ -120,7 +120,8 @@ async function main() {
     if (!turn) row(model.kept ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
     say('Loading the model…');
     start = performance.now();
-    const frontend = await ort.InferenceSession.create(files[0], inPlace);
+    // The front end is small, and its 8-bit convolutions do not load in place.
+    const frontend = await ort.InferenceSession.create(files[0], { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled' });
     const encoder = await ort.InferenceSession.create(files[1], inPlace);
     const decoder = await ort.InferenceSession.create(files[2], { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
     files.length = 0;   // The runtime has its own copies now.

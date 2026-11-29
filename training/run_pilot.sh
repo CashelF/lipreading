@@ -47,4 +47,5 @@ fi
 # The files a browser runs, scored on speakers nothing here trained on. Needs data/train/onnx-tools (docs/TRAINING.md).
 PYTHONPATH="$data/onnx-tools" exec "$python" training/export.py --checkpoint "$data/runs/flare-18/best.pt" \
   --frontend "$data/frontends/res64/frontend.pt" --output "$data/exports/flare-18-res64" \
+  --calibration "$data/lips/avyt-talking-000000.tar" "$data/avyt/vox2/vox2-dev-000000.tar" \
   --vocabulary "$data/vocabulary/unigram1000.model" --shards "$data/avyt/vox2/vox2-test-000000.tar"
