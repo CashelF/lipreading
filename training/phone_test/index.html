@@ -24,13 +24,12 @@ th { color: var(--ink2); font-weight: 500; }
 <body>
 <main>
   <h1>Lipreader speed test</h1>
-  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it checks that this browser computes the right output and times the model three ways, reloading itself in between: about three minutes. Keep the screen on and leave this tab in front.</p>
+  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it checks that this browser computes the right output and times the model twice, alone and with face tracking running beside it, reloading itself in between: about two minutes. Keep the screen on and leave this tab in front.</p>
   <button id="go">Start</button>
   <p id="status"></p>
   <p id="verdict"></p>
   <table id="numbers" hidden><tr><th>Step</th><th>Result</th></tr></table>
 </main>
-<script src="ort/ort.wasm.min.js"></script>
 <script>
 const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
 const say = (text) => { document.getElementById('status').textContent = text; report({ progress: text }); };
@@ -42,164 +41,130 @@ const row = (label, value) => {
   document.getElementById('numbers').append(tr);
 };
 const median = (values) => values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)];
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function download(file, label) {
-  // Kept in the browser's cache storage under the file's date and size, so a later run or turn does not download again.
-  let cache = null, key = null;
-  try {
-    const head = await fetch(file, { method: 'HEAD', cache: 'no-store' });
-    key = `${new URL(file, location.href).href}?v=${encodeURIComponent(head.headers.get('Last-Modified') + head.headers.get('Content-Length'))}`;
-    cache = await caches.open('lipreader-speed-test');
-    const kept = await cache.match(key);
-    if (kept) return { bytes: new Uint8Array(await kept.arrayBuffer()), kept: true };
-    for (const old of await cache.keys()) if (old.url.startsWith(new URL(file, location.href).href)) await cache.delete(old);
-  } catch (error) { cache = null; }
-  const response = await fetch(file, { cache: 'no-store' });
-  if (!response.ok) throw new Error(`${file}: ${response.status}`);
-  const total = Number(response.headers.get('Content-Length'));
-  const bytes = new Uint8Array(total);
-  const reader = response.body.getReader();
-  let done = 0, shown = -1;
-  for (;;) {
-    const part = await reader.read();
-    if (part.done) break;
-    bytes.set(part.value, done);
-    done += part.value.length;
-    const percent = Math.floor(done / total * 10) * 10;
-    if (percent !== shown) { shown = percent; document.getElementById('status').textContent = `Downloading ${label}: ${percent}%`; }
-  }
-  if (cache) await cache.put(key, new Response(bytes)).catch(() => null);
-  return { bytes, kept: false };
-}
-
-// The 8-bit files are already optimized. Nothing else: the session entries that make the runtime use a
-// file's bytes in place give wrong output here without any error, which the check below would catch.
-const asSaved = { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled' };
-
-async function timed(session, feeds, output, seconds) {
-  let result = await session.run(feeds);
-  const times = [];
-  for (let i = 0; i < 3; i += 1) {
-    const start = performance.now();
-    result = await session.run(feeds);
-    await result[output].getData();
-    times.push((performance.now() - start) / seconds);
-  }
-  return [Math.round(median(times)), result];
-}
-
-// One thread count per page load, because the runtime fixes it when it starts. ?threads=N runs one turn.
-// Four was the best of 2, 4, 6 and 8 on the first phone tested; its neighbours are still unmeasured.
+// Two turns, each its own page load: the model alone, then the model with face tracking running beside it, which
+// is what an app needs. Four threads suit a phone with four fast cores; ?threads=N tries another count.
 const query = new URLSearchParams(location.search);
 const cores = navigator.hardwareConcurrency || 1;
-const most = (count) => (self.crossOriginIsolated ? Math.min(count, cores) : 1);
-const plan = query.get('threads') ? [most(Number(query.get('threads')))] : [...new Set([4, 5, 3].map(most))];
+const threads = self.crossOriginIsolated ? Math.min(Number(query.get('threads')) || 4, cores) : 1;
+const plan = [false, true];
 const turn = Math.min(Number(query.get('turn')) || 0, plan.length - 1);
 const earlier = () => { try { return JSON.parse(sessionStorage.getItem('turns') || '[]'); } catch (error) { return []; } };
-const named = (threads) => `${threads} CPU thread${threads > 1 ? 's' : ''}`;
+const named = (beside) => (beside ? 'With face tracking beside it' : 'The model alone');
+
+// Face tracking as an app would run it: MediaPipe's face landmarks on a 640x480 picture 25 times a second, on this
+// page's thread and the GPU, while the model works in its own. The picture is a stock portrait, shifted a little
+// every frame.
+async function faceTracker() {
+  const base = new URL('ort/', location.href).href;
+  const vision = await import(`${base}vision_bundle.mjs`);
+  const files = await vision.FilesetResolver.forVisionTasks(base.slice(0, -1));
+  const make = (delegate) => vision.FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: `${base}face_landmarker.task`, delegate }, runningMode: 'VIDEO', numFaces: 1 });
+  let delegate = 'GPU', tracker;
+  try { tracker = await make('GPU'); } catch (error) { delegate = 'CPU'; tracker = await make('CPU'); }
+  const portrait = new Image();
+  portrait.src = `${base}portrait.jpg`;
+  await portrait.decode();
+  const canvas = document.createElement('canvas');
+  [canvas.width, canvas.height] = [640, 480];
+  const context = canvas.getContext('2d');
+  const high = 480, wide = portrait.width * high / portrait.height;
+  let times = [], found = 0, began = 0, timer = null, frame = 0;
+  const tick = () => {
+    frame += 1;
+    context.fillRect(0, 0, 640, 480);
+    context.drawImage(portrait, (640 - wide) / 2 + (frame % 9) - 4, 0, wide, high);
+    const start = performance.now();
+    found += tracker.detectForVideo(canvas, start).faceLandmarks.length ? 1 : 0;
+    times.push(performance.now() - start);
+  };
+  return {
+    delegate,
+    start() { times = []; found = 0; began = performance.now(); timer = setInterval(tick, 40); },
+    stop() {
+      clearInterval(timer);
+      const seconds = (performance.now() - began) / 1000;
+      return { fps: +(times.length / seconds).toFixed(1), ms: +median(times.length ? times : [0]).toFixed(1), found: +(found / Math.max(1, times.length)).toFixed(2) };
+    },
+  };
+}
 
 async function main() {
   const button = document.getElementById('go');
   button.disabled = true;
-  const threads = plan[turn];
-  ort.env.wasm.wasmPaths = new URL('ort/', location.href).href;
-  // Several CPU threads need an isolated page, which the server's headers ask for.
-  ort.env.wasm.numThreads = threads;
-  const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads };
+  const beside = plan[turn];
+  const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads, face_tracking: beside };
   const done = turn ? earlier() : [];
-  for (const one of done) row(named(one.threads), `${one.total} ms per second of video`);
+  for (const one of done) row(named(one.beside), `${one.total} ms per second of video`);
   document.getElementById('numbers').hidden = false;
   try {
-    const made = await (await fetch('model/export.json', { cache: 'no-store' })).json();
-    const size = made.resolution;
-    result.frame_size = size;
-    // One file at a time, each dropped once the runtime has its own copy: the encoder alone is a third of a gigabyte.
-    let megabytes = 0, waited = 0, loading = 0, keptModel = false;
-    const load = async (file, label, options) => {
-      let start = performance.now();
-      let fetched = await download(file, label);
-      waited += performance.now() - start;
-      megabytes += fetched.bytes.length / 1e6;
-      keptModel = keptModel || (file.includes('encoder') && fetched.kept);
-      start = performance.now();
-      const session = await ort.InferenceSession.create(fetched.bytes, options);
-      loading += performance.now() - start;
-      fetched = null;
-      return session;
-    };
-    say('Downloading and loading the model…');
-    const encoder = await load('model/encoder-int8.ort', 'the model', asSaved);
-    const frontend = await load('model/frontend-int8.ort', 'the front end', asSaved);
-    const decoder = await load('model/decoder.onnx', 'the decoder', { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
-    result.download_s = +(waited / 1000).toFixed(1);
-    result.megabytes = Math.round(megabytes);
-    result.kept_from_earlier = keptModel;
-    result.load_s = +(loading / 1000).toFixed(1);
-    if (!turn) row(keptModel ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
+    // The model lives in a worker (model.js). It reports twice: once loaded and checked, and once timed.
+    const model = new Worker('model.js');
+    const next = () => new Promise((resolve, reject) => {
+      model.onmessage = (event) => {
+        if (event.data.say) say(event.data.say);
+        else if (event.data.show) document.getElementById('status').textContent = event.data.show;
+        else if (event.data.failed) reject(new Error(event.data.failed));
+        else resolve(event.data);
+      };
+      model.onerror = (event) => reject(new Error(event.message || 'the model worker stopped'));
+    });
+    model.postMessage({ base: location.href.split('?')[0], threads });
+    Object.assign(result, (await next()).ready);
+    if (!turn) row(result.kept_from_earlier ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
     if (!turn) row('Load', `${result.load_s} s`);
-    // Does this browser compute what the export computed? A made-up clip and the expected states come with the model.
-    say('Checking the output…');
-    const check = new Float32Array((await (await fetch('model/check.bin', { cache: 'no-store' })).arrayBuffer()));
-    const pixels = made.check_frames * size * size, width = made.state_width;
-    const known = await frontend.run({ video: new ort.Tensor('float32', check.slice(0, pixels), [1, made.check_frames, size, size]) });
-    const got = await (await encoder.run({ features: known.features })).states.getData();
-    let agreement = 0;
-    for (let frame = 0; frame < made.check_frames; frame += 1) {
-      let dot = 0, mine = 0, theirs = 0;
-      for (let i = frame * width; i < (frame + 1) * width; i += 1) { dot += got[i] * check[pixels + i]; mine += got[i] * got[i]; theirs += check[pixels + i] * check[pixels + i]; }
-      agreement += dot / Math.sqrt(mine * theirs) / made.check_frames;
+    if (!turn) row('Output check', `passed (${result.matches_reference.toFixed(3)} of 1)`);
+    let face = null;
+    if (beside) {
+      say('Starting face tracking…');
+      face = await faceTracker();
+      result.face_on = face.delegate;
+      face.start();
+      await wait(3000);
+      const alone = face.stop();
+      [result.face_alone_fps, result.face_alone_ms, result.face_found] = [alone.fps, alone.ms, alone.found];
+      row(`Face tracking by itself (${face.delegate})`, `${alone.fps} frames a second, ${alone.ms} ms each`);
+      face.start();
     }
-    result.matches_reference = +agreement.toFixed(4);
-    if (!(agreement > 0.98)) throw new Error(`wrong output: it matches the reference only ${agreement.toFixed(3)} where 1 is identical`);
-    if (!turn) row('Output check', `passed (${agreement.toFixed(3)} of 1)`);
-    say('Reading 4 seconds of video, four times…');
-    const seconds = 4, frames = seconds * 25;
-    const video = new Float32Array(frames * size * size);
-    for (let i = 0; i < video.length; i += 1) video[i] = Math.random() * 2 - 1;
-    let seen, read;
-    [result.frontend_ms_per_video_second, seen] = await timed(frontend, { video: new ort.Tensor('float32', video, [1, frames, size, size]) }, 'features', seconds);
-    [result.encoder_ms_per_video_second, read] = await timed(encoder, { features: seen.features }, 'states', seconds);
-    say('Writing the words…');
-    // One decoder call per word piece, each with every piece so far, for the 3 candidate sentences the search keeps
-    // (wider gains nothing); speech is about 3 pieces a second.
-    const beams = 3, one = await read.states.getData();
-    const kept = new Float32Array(beams * one.length);
-    for (let beam = 0; beam < beams; beam += 1) kept.set(one, beam * one.length);
-    const states = new ort.Tensor('float32', kept, [beams, ...read.states.dims.slice(1)]);
-    start = performance.now();
-    for (let step = 1; step <= seconds * 3; step += 1) {
-      const tokens = new ort.Tensor('int64', BigInt64Array.from({ length: beams * step }, () => 5n), [beams, step]);
-      await decoder.run({ states, tokens });
-    }
-    result.decoder_ms_per_video_second = Math.round((performance.now() - start) / seconds);
-    result.total_ms_per_video_second = result.frontend_ms_per_video_second + result.encoder_ms_per_video_second + result.decoder_ms_per_video_second;
+    model.postMessage({ go: true });
+    Object.assign(result, (await next()).timed);
+    model.terminate();
     if (performance.memory) result.js_heap_mb = Math.round(performance.memory.usedJSHeapSize / 1e6);
-    row(named(threads), `${result.total_ms_per_video_second} ms per second of video`);
-    done.push({ threads, total: result.total_ms_per_video_second });
+    row(`${named(beside)} (${threads} CPU threads)`, `${result.total_ms_per_video_second} ms per second of video`);
+    if (face) {
+      const during = face.stop();
+      [result.face_fps, result.face_ms] = [during.fps, during.ms];
+      row('Face tracking meanwhile', `${during.fps} frames a second, ${during.ms} ms each`);
+    }
+    done.push({ beside, total: result.total_ms_per_video_second });
     try { sessionStorage.setItem('turns', JSON.stringify(done)); } catch (error) { /* The table then shows this turn only. */ }
-    // Give the memory back before the next turn loads its own copy.
-    for (const session of [frontend, encoder, decoder]) await session.release();
     if (turn + 1 < plan.length) {
       await report(result);
-      say(`Next: ${named(plan[turn + 1])}…`);
-      location.replace(`?auto&turn=${turn + 1}`);
+      say(`Next: ${named(plan[turn + 1]).toLowerCase()}…`);
+      query.set('auto', '');
+      query.set('turn', turn + 1);
+      location.replace(`?${query}`);
       return;
     }
-    const fastest = done.reduce((a, b) => (b.total < a.total ? b : a));
+    // Usable means both keep up at once: the model faster than real time and face tracking at the camera's 25 frames a second.
     const verdict = document.getElementById('verdict');
-    verdict.textContent = fastest.total < 1000 ? `Fast enough with ${named(fastest.threads)}: ${(1000 / fastest.total).toFixed(1)} times faster than real time.`
-      : `Too slow: ${(fastest.total / 1000).toFixed(1)} seconds of work per second of video at best.`;
-    verdict.className = fastest.total < 1000 ? 'ok' : 'no';
+    const total = result.total_ms_per_video_second;
+    const both = total < 1000 && (!face || result.face_fps >= 24);
+    verdict.textContent = !face ? `${(1000 / total).toFixed(1)} times real time.`
+      : both ? `Both keep up: the model at ${(1000 / total).toFixed(1)} times real time with face tracking at ${result.face_fps} frames a second beside it.`
+      : `They do not both keep up: the model at ${(1000 / total).toFixed(1)} times real time, face tracking at ${result.face_fps} frames a second.`;
+    verdict.className = both ? 'ok' : 'no';
     say('Done. The numbers were sent back automatically.');
   } catch (error) {
-    result.error = String(error).slice(0, 300);
+    result.error = String(error && error.message ? error.message : error).slice(0, 300);
     say('It stopped with an error; the details were sent back.');
   }
   if (!(await report(result))) document.getElementById('status').textContent = 'Done, but the numbers could not be sent back. Please send a screenshot.';
   button.disabled = false;
 }
 fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json()).then((made) => {
-  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'decoder.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
+  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
   document.getElementById('size').textContent = `about ${Math.round(megabytes)}`;
 }).catch(() => null);
 document.getElementById('go').onclick = main;

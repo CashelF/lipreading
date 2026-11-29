@@ -184,22 +184,22 @@ The export packages live in a folder of their own: the app runs from the model e
 
 - **`frontend-int8.ort`** (19 MB) and **`encoder-int8.ort`** (344 MB): what a phone's CPU runs. The first turns video at the front end's frame size into one feature vector per frame; the second turns those into the text side's states and CTC scores. Every product with a stored weight matrix runs in 8-bit integers (ONNX Runtime's dynamic quantization of `MatMul`); convolutions and attention's products of two activations stay in floats.
 - **`frontend.onnx`** (57 MB): the front end in floats, the reference the 8-bit front end is checked against.
-- **`decoder.onnx`** (28 MB): states and the tokens so far to the next token's scores.
+- **`memory.onnx`** (3 MB) and **`decoder.onnx`** (24 MB): the first turns a clip's states into what the decoder reads of them, once per clip; the second turns that memory and the tokens so far into the next token's scores. Inside the decoder that work would be redone at every token.
 - **`encoder.onnx`** (1.3 GB): the float reference the 8-bit encoder is checked against. Not for a phone.
 - **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.6%.
 - **`check.bin`:** a made-up clip and the states the 8-bit graphs give for it, so a browser can check that it computes the same.
 - **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so create each session with `graphOptimizationLevel: 'disabled'` and nothing else. Do not add the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers`: the browser build frees the file's bytes after loading, and the encoder then computes from freed memory. It raises nothing, takes the same time and gives wrong output (it matched the reference at 0.02 where the right loading matches at 0.998). This guide recommended those entries from 2026-11-28 morning until that evening, and the 0.7 GB of memory reported with them was wrong: the model needs about 1.1 GB, 1.3 GB while loading.
-- **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
+- **Left to the app:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the search over candidate sentences is `LipReader.search`, to be written again in the page.
 
-Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly), for the phone model loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video.
+Measured 2026-11-29 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly, the model in a worker), for the phone model loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video.
 
 | CPU threads | Whole model | Front end | Encoder | Decoder |
 | --- | --- | --- | --- | --- |
-| 1 | 410 ms | 207 ms | 152 ms | 51 ms |
-| 2 | 225 ms | 112 ms | 85 ms | 28 ms |
-| 4 | 124 ms | 65 ms | 43 ms | 16 ms |
+| 1 | 378 ms | 203 ms | 152 ms | 23 ms |
+| 2 | 226 ms | 113 ms | 99 ms | 14 ms |
+| 4 | 117 ms | 65 ms | 44 ms | 8 ms |
 
-It matches the export's check file at 0.998. In floats the model takes 4 GB of memory, so the 8-bit files are the only ones a phone can run.
+It matches the export's check file at 0.998. In floats the model takes 4 GB of memory, so the 8-bit files are the only ones a phone can run. With MediaPipe's face landmarks running beside it at 25 frames a second (in software here, 36 ms a frame), the model takes 141 ms on four threads and face tracking holds 24.6 frames a second.
 
 **The front end's depthwise convolutions are 8-bit too.** In floats the browser runtime runs them on one thread however many are available (39 ms for one of them at 100 frames, on one thread or four), which made them a third of the front end's time on four threads. In 8 bits it spreads them over the threads: the front end went from 105 ms to 73 ms per second of video on four threads, for 30.6% against 30.4% on the 600 held-out clips. Their value ranges are fixed at export from 64 clips of the `--calibration` shards, so those must be video like the model will see and must not be the held-out shards. Tried and not kept: the patch convolutions written as matrix products (9% faster on one thread, no faster on four).
 
@@ -208,14 +208,24 @@ It matches the export's check file at 0.998. In floats the model takes 4 GB of m
 ## Phone test
 
 ```bash
-mkdir -p data/train/ort-web && (cd data/train/ort-web && for file in ort.wasm.min.js ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm; do
-  curl -sSO "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.29.0/dist/$file"; done)
+mkdir -p data/train/ort-web && (cd data/train/ort-web &&
+  for file in ort.wasm.min.js ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm; do
+    curl -sSO "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.29.0/dist/$file"; done &&
+  for file in vision_bundle.mjs wasm/vision_wasm_internal.js wasm/vision_wasm_internal.wasm; do
+    curl -sSO "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/$file"; done &&
+  curl -sSO https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task &&
+  curl -sSO https://storage.googleapis.com/mediapipe-assets/portrait.jpg)
 systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PWD" \
   python3 training/phone_test/server.py --model data/train/exports/flare-18-res64 --runtime data/train/ort-web
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. Each turn it first checks its output against the export's `check.bin` and stops if it does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates. It takes three turns, on 4, 5 and 3 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts; which count is best depends on how many fast cores the phone has. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` runs one turn and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. It runs the model in a worker on four CPU threads, as an app would, and takes two turns, reloading itself in between:
+
+1. **The model alone.** It first checks its output against the export's `check.bin` and stops if it does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates.
+2. **The model with face tracking beside it.** MediaPipe's face landmarks run on a 640×480 picture of a stock portrait 25 times a second, on the page's own thread and the GPU, while the same timing repeats. It reports the frames a second face tracking reached by itself and during the model's work.
+
+The verdict is whether both keep up at once: the model faster than real time and face tracking at 24 frames a second or more. Each turn's numbers are posted back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=N` tries another thread count and `?auto` starts without the button.
 
 Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), the phone model at 64×64 frames, per second of video, from the two runs that loaded it correctly (output check passed at 0.998, runtime 1.29.0):
 
@@ -232,6 +242,7 @@ Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 
 - **The encoder is the phone's slow part:** ten times slower than on this desktop, where the front end is five times slower.
 - **Two earlier runs that day** took 863 ms (greedy decoder) and 935 ms on four threads. They used the loading entries that give wrong output, so they timed the work without the model working; the 8-bit convolutions then took the front end from 435 ms to 354 ms.
 - **Its GPU did not pay:** it ran the float front end in 299 ms, no better than the CPU does now. `frontend.onnx` stays as the float reference.
+- **Since those runs** the decoder's work on the clip is done once per clip instead of at every token (16 ms to 8 ms on this desktop; it was 65 to 73 ms on the phone), and the page runs the model in a worker with face tracking beside it. Neither is measured on the phone yet.
 - Not measured: an iPhone.
 
 To check the page without a phone, run headless Chrome as its own unit and read the result file:

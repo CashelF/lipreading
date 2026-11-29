@@ -15,7 +15,8 @@ Writes into ``--output``:
   many it has;
 - ``check.bin``: a made-up clip and what the 8-bit graphs give for it here, so a browser can
   check that it computes the same before anyone trusts its timings;
-- ``decoder.onnx``: states and the tokens so far to the next token's log-probabilities;
+- ``memory.onnx``: a clip's states to what the decoder reads of them, once per clip;
+- ``decoder.onnx``: that memory and the tokens so far to the next token's log-probabilities;
 - ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
 
 Needs ``onnx`` and ``onnxruntime``, which the model environment does not carry (docs/TRAINING.md).
@@ -30,12 +31,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import math
+
 import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
 
-from training.model import Frontend, LipReader, shrink
+from training.model import Frontend, LipReader, positions, shrink
 
 OPSET = 17
 CHECK_FRAMES = 50
@@ -86,19 +89,51 @@ class EncoderForExport(nn.Module):
         return states, self.model.ctc(states).log_softmax(-1)
 
 
-class DecoderForExport(nn.Module):
+class MemoryForExport(nn.Module):
+    """One clip's states (1, T, D) to what the decoder's cross-attention reads of them: for each decoder
+    layer its keys, then its values (2 x layers, T, D). Computed once per clip. Inside the decoder it
+    would be computed again at every token, and it is most of the decoder's work."""
+
     def __init__(self, model: LipReader):
         super().__init__()
         self.model = model
 
-    def forward(self, states, tokens):
-        """states (B, T, D); tokens (B, U), each row starting with the sentence marker. Returns (B, V)."""
-        padding = torch.zeros(states.shape[:2], dtype=torch.bool, device=states.device)
-        return self.model.decode_step(tokens, states, padding)[:, -1].log_softmax(-1)
+    def forward(self, states):
+        rows = []
+        for layer in self.model.decoder.layers:
+            (_, key, value), (_, key_bias, value_bias) = layer.multihead_attn.in_proj_weight.chunk(3), layer.multihead_attn.in_proj_bias.chunk(3)
+            rows += [F.linear(states[0], key, key_bias), F.linear(states[0], value, value_bias)]
+        return torch.stack(rows)
+
+
+class DecoderForExport(nn.Module):
+    """The model's ``decode_step`` for its last position, reading the memory instead of the states."""
+
+    def __init__(self, model: LipReader):
+        super().__init__()
+        self.model = model
+
+    def forward(self, memory, tokens):
+        """memory (2 x layers, T, D) from MemoryForExport; tokens (B, U), each row starting with the sentence marker. Returns (B, V)."""
+        model = self.model
+        x = model.embed(tokens) * math.sqrt(model.dim) + positions(tokens.shape[1], model.dim, tokens.device)
+        order = torch.arange(tokens.shape[1], device=tokens.device)
+        later = order[None] > order[:, None]  # A position never sees the ones after it.
+        for index, layer in enumerate(model.decoder.layers):
+            y = layer.norm1(x)
+            x = x + attention_for_export(layer.self_attn, y, y, y, attn_mask=later)[0]
+            cross, heads = layer.multihead_attn, layer.multihead_attn.num_heads
+            query = F.linear(layer.norm2(x), cross.in_proj_weight.chunk(3)[0], cross.in_proj_bias.chunk(3)[0])
+            query = query.view(x.shape[0], x.shape[1], heads, -1).transpose(1, 2)
+            keys, values = (memory[2 * index + part].view(1, memory.shape[1], heads, -1).transpose(1, 2) for part in (0, 1))
+            attended = F.scaled_dot_product_attention(query, keys, values)  # One clip's memory serves every candidate.
+            x = x + cross.out_proj(attended.transpose(1, 2).reshape(attended.shape[0], attended.shape[2], -1))
+            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm3(x))))
+        return model.output(model.decoder.norm(x))[:, -1].log_softmax(-1)
 
 
 def export(model: LipReader, output: Path, calibration: list) -> dict:
-    """Write the five graphs; returns each file's size in MB. ``calibration``: normalized clips
+    """Write the six graphs; returns each file's size in MB. ``calibration``: normalized clips
     (1, T, R, R) at the front end's frame size, as arrays, from video like the model will see."""
     import onnx
     import onnxruntime
@@ -129,11 +164,15 @@ def export(model: LipReader, output: Path, calibration: list) -> dict:
                           dynamic_axes={'features': {1: 'frames'}, 'states': {1: 'frames'}, 'ctc': {1: 'frames'}})
         with torch.no_grad():
             states = encoder(features)[0]
-        tokens = torch.full((1, 3), model.sos_eos, dtype=torch.long)
-        torch.onnx.export(DecoderForExport(model).eval(), (states, tokens), str(output / 'decoder.onnx'),
-                          input_names=['states', 'tokens'], output_names=['scores'], opset_version=OPSET, dynamo=False,
-                          dynamic_axes={'states': {0: 'beams', 1: 'frames'}, 'tokens': {0: 'beams', 1: 'tokens'},
-                                        'scores': {0: 'beams'}})
+        remember = MemoryForExport(model).eval()
+        torch.onnx.export(remember, (states,), str(output / 'memory.onnx'), input_names=['states'], output_names=['memory'],
+                          opset_version=OPSET, dynamo=False, dynamic_axes={'states': {1: 'frames'}, 'memory': {1: 'frames'}})
+        with torch.no_grad():
+            memory = remember(states)
+        tokens = torch.full((2, 3), model.sos_eos, dtype=torch.long)
+        torch.onnx.export(DecoderForExport(model).eval(), (memory, tokens), str(output / 'decoder.onnx'),
+                          input_names=['memory', 'tokens'], output_names=['scores'], opset_version=OPSET, dynamo=False,
+                          dynamic_axes={'memory': {1: 'frames'}, 'tokens': {0: 'beams', 1: 'tokens'}, 'scores': {0: 'beams'}})
     finally:
         for module in attentions:
             del module.forward  # Back to the class's own.
@@ -166,7 +205,7 @@ def export(model: LipReader, output: Path, calibration: list) -> dict:
     features = session(output / 'frontend-int8.ort', 1, as_saved=True).run(None, {'video': video})[0]
     states = session(output / 'encoder-int8.ort', 1, as_saved=True).run(None, {'features': features})[0]
     (output / 'check.bin').write_bytes(video.tobytes() + states.astype(np.float32).tobytes())
-    names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'decoder.onnx')
+    names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx')
     return {name: round((output / name).stat().st_size / 1e6, 1) for name in names}
 
 
@@ -225,7 +264,7 @@ def main():
         # Each pair is a front end and the encoder that reads it.
         encoders = {'float': (session(args.output / 'frontend.onnx'), session(args.output / 'encoder.onnx')),
                     'int8': (session(args.output / 'frontend-int8.ort'), session(args.output / 'encoder-int8.ort'))}
-        decoder = session(args.output / 'decoder.onnx')
+        remember, decoder = session(args.output / 'memory.onnx'), session(args.output / 'decoder.onnx')
         rows = {'torch': [], **{name: [] for name in encoders}}
         agree = {name: [0, 0] for name in encoders}  # Frames whose best CTC token is the PyTorch model's; frames.
         decoder_gap = 0.0
@@ -242,7 +281,8 @@ def main():
                     rows['torch'].append(score(text, vocabulary.decode(ids)))
                     prefix = torch.tensor([[model.sos_eos] + ids[:5]], device=device)
                     wanted = model.decode_step(prefix, states, torch.zeros_like(states[..., 0], dtype=torch.bool))[:, -1].log_softmax(-1)
-                    got = decoder.run(None, {'states': states.cpu().numpy(), 'tokens': prefix.cpu().numpy()})[0]
+                    memory = remember.run(None, {'states': states.cpu().numpy()})[0]
+                    got = decoder.run(None, {'memory': memory, 'tokens': prefix.cpu().numpy()})[0]
                     decoder_gap = max(decoder_gap, float((torch.from_numpy(got) - wanted.cpu()).abs().max()))
                     for name, (frontend, encoder) in encoders.items():
                         exported, ctc = encoder.run(None, {'features': frontend.run(None, {'video': clip.cpu().numpy()})[0]})
