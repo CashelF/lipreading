@@ -90,6 +90,17 @@ async function faceTracker() {
   };
 }
 
+// Can a web page reach this device's neural processor? WebNN is the browser interface for it; the model does not
+// use it, this only records what the browser offers.
+async function neuralDevices() {
+  if (!navigator.ml) return 'none';
+  const offered = [];
+  for (const deviceType of ['npu', 'gpu', 'cpu']) {
+    try { await navigator.ml.createContext({ deviceType }); offered.push(deviceType); } catch (error) { /* Not offered. */ }
+  }
+  return offered.join(' ') || 'none';
+}
+
 async function main() {
   const button = document.getElementById('go');
   button.disabled = true;
@@ -115,6 +126,10 @@ async function main() {
     if (!turn) row(result.kept_from_earlier ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
     if (!turn) row('Load', `${result.load_s} s`);
     if (!turn) row('Output check', `passed (${result.matches_reference.toFixed(3)} of 1)`);
+    if (!turn) {
+      result.webnn = await neuralDevices();
+      row('Neural network interface (WebNN)', result.webnn);
+    }
     let face = null;
     if (beside) {
       say('Starting face tracking…');
