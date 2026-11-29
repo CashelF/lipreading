@@ -62,9 +62,9 @@ Measured 2026-11-28. Held-out WER is on VoxCeleb2 speakers that nothing here tra
 - **The 64×64 front end costs 1 point and 8-bit arithmetic 0.7**, so the phone model is 6.9 points behind FLARE.
 - **Dropping layers costs accuracy and saves little.** After a full 2,400-hour stage 2, 12 of the 18 layers score 43.5% where all 18 score 34.5%, and 9 score 51.4%. A layer is 17M parameters but about 3% of the compute.
 - **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. On the GPU the front end is 63% of the encoder side.
-- **8-bit weights are required in a browser.** They run faster than floats (444 ms against 711 ms per second of video on one thread) and need 0.7 GB of memory where floats need 4 GB.
-- **It runs in a browser faster than real time.** The phone model reads a second of video in 0.16 s on four CPU threads of this desktop ([measured in Chrome](#export-for-the-browser)).
-- **On a real phone it fits and is just faster than real time:** 0.94 s per second of video on four threads of an Android phone, half of it front end and half encoder ([the phone test](#phone-test)). That leaves no room for face tracking beside it, so speed on the phone is the next thing to improve.
+- **8-bit weights are required in a browser.** In floats the model needs 4 GB of memory there; in 8 bits about 1.1 GB, and it runs faster.
+- **It runs in a browser ten times faster than real time on this desktop:** 0.10 s per second of video on four CPU threads, with a runtime built for it ([measured in Chrome](#export-for-the-browser)).
+- **On a real phone it was just faster than real time** before the faster runtime: 0.94 s per second of video on four threads of an Android phone ([the phone test](#phone-test)). Those runs also loaded the encoder in a way that turned out to give wrong output, so the phone has not yet run the model correctly; the test now checks that.
 
 ## Extract features
 
@@ -183,38 +183,61 @@ PYTHONPATH=data/train/onnx-tools .venv-model/bin/python training/export.py \
 The export packages live in a folder of their own: the app runs from the model environment, and nothing is added to its pinned packages.
 
 - **`frontend-int8.ort`** (19 MB) and **`encoder-int8.ort`** (344 MB): what a phone's CPU runs. The first turns video at the front end's frame size into one feature vector per frame; the second turns those into the text side's states and CTC scores. Every product with a stored weight matrix runs in 8-bit integers (ONNX Runtime's dynamic quantization of `MatMul`); convolutions and attention's products of two activations stay in floats.
-- **`frontend.onnx`** (57 MB): the front end in floats, for a browser GPU (WebGPU). It is over half of the CPU's work and all convolutions, so it is the part worth moving.
+- **`frontend.onnx`** (57 MB): the front end in floats, the reference the 8-bit front end is checked against.
 - **`decoder.onnx`** (28 MB): states and the tokens so far to the next token's scores.
 - **`encoder.onnx`** (1.3 GB): the float reference the 8-bit encoder is checked against. Not for a phone.
 - **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.6%.
-- **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so the browser can use their weights in place. Create each session with `graphOptimizationLevel: 'disabled'` and, for the encoder, the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers` set to `'1'` (the front end is small, and its 8-bit convolutions do not load that way), as `training/phone_test/index.html` does. That took memory from 1.0 GB to 0.7 GB.
+- **`check.bin`:** a made-up clip and the states the 8-bit graphs give for it, so a browser can check that it computes the same.
+- **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so create each session with `graphOptimizationLevel: 'disabled'` and nothing else. Do not add the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers`: the browser build frees the file's bytes after loading, and the encoder then computes from freed memory. It raises nothing, takes the same time and gives wrong output (it matched the reference at 0.02 where the right loading matches at 0.998). This guide recommended those entries from 2026-11-28 morning until that evening, and the 0.7 GB of memory reported with them was wrong: the model needs about 1.1 GB, 1.3 GB while loading.
 - **Left to the app:** the graph takes frames already cut to the centre 88×88 of the mouth crop, resized to the front end's frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the page decodes greedily where `evaluate.py` uses beam search.
 
-Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.22.0, WebAssembly), for the phone model: front end, encoder, and the decoder keeping 3 candidates.
+Measured 2026-11-28 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly), for the phone model loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video. The fast build is [the runtime built from source](#the-runtime-build); the published one is what npm ships.
 
-| CPU threads | Per second of video | Front end | Encoder | Decoder |
-| --- | --- | --- | --- | --- |
-| 2 | 259 ms | 122 ms | 109 ms | 28 ms |
-| 4 | 155 ms | 73 ms | 61 ms | 21 ms |
-| 8 | 152 ms | 85 ms | 50 ms | 17 ms |
+| CPU threads | Fast build | Front end | Encoder | Decoder | Published build |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 299 ms | 166 ms | 82 ms | 51 ms | 410 ms |
+| 2 | 160 ms | 90 ms | 43 ms | 27 ms | 225 ms |
+| 4 | 101 ms | 57 ms | 27 ms | 17 ms | 124 ms |
+| 8 | 121 ms | 79 ms | 27 ms | 15 ms | — |
 
-On one thread it takes about 440 ms; in floats 711 ms and 4 GB of memory, so the 8-bit files are the only ones a phone can run.
+Both builds match the export's check file at 0.998. In floats the model takes 4 GB of memory, so the 8-bit files are the only ones a phone can run.
 
 **The front end's depthwise convolutions are 8-bit too.** In floats the browser runtime runs them on one thread however many are available (39 ms for one of them at 100 frames, on one thread or four), which made them a third of the front end's time on four threads. In 8 bits it spreads them over the threads: the front end went from 105 ms to 73 ms per second of video on four threads, for 30.6% against 30.4% on the 600 held-out clips. Their value ranges are fixed at export from 64 clips of the `--calibration` shards, so those must be video like the model will see and must not be the held-out shards. Tried and not kept: the patch convolutions written as matrix products (9% faster on one thread, no faster on four).
+
+## The runtime build
+
+The encoder's time is 8-bit matrix products. The published ONNX Runtime Web multiplies them with plain SIMD; its source also has a kernel that uses relaxed SIMD, which a browser turns into the CPU's dot-product instructions, but the published files are built without it. Built with it, the encoder runs about twice as fast on this desktop (43 ms to 27 ms per second of video on four threads) and gives the same output to within the check's tolerance.
+
+```bash
+mkdir -p data/train/runtime-build && cd data/train/runtime-build
+echo '{"type": "commonjs"}' > package.json   # The repository's own package.json would make the build's Node scripts ES modules.
+curl -LO https://distfiles.alpinelinux.org/distfiles/edge/onnxruntime-1.29.0.tar.gz && tar -xzf onnxruntime-1.29.0.tar.gz
+git clone https://github.com/emscripten-core/emsdk.git onnxruntime-1.29.0/cmake/external/emsdk
+uv venv --python 3.12 venv && uv pip install --python venv/bin/python cmake==3.31.6 flatbuffers numpy
+cd onnxruntime-1.29.0 && PATH="$PWD/../venv/bin:$PATH" python tools/ci_build/build.py --config Release --build_dir ../build \
+  --skip_submodule_sync --build_wasm --enable_wasm_simd --enable_wasm_threads --enable_wasm_relaxed_simd \
+  --enable_wasm_api_exception_catching --skip_tests --parallel 32 --cmake_generator Ninja
+```
+
+- It takes about 12 minutes on 32 cores and writes `build/Release/ort-wasm-relaxedsimd-threaded.mjs` and `.wasm`. Run it under a memory cap like every other job here.
+- The source comes from Alpine Linux's mirror of the release archive, because github.com/microsoft/onnxruntime returned 404 on 2026-11-28. The same flags are in the source's own build workflow, plus `--enable_wasm_relaxed_simd`.
+- The page's JavaScript must be the same version: `ort.wasm.min.js` from the npm package `onnxruntime-web@1.29.0`, with `ort.env.wasm.simd = 'relaxed'` and `ort.env.wasm.wasmPaths` naming the two built files.
+- Browsers without relaxed SIMD need the published `ort-wasm-simd-threaded.mjs` and `.wasm` from the same npm package.
 
 ## Phone test
 
 ```bash
-mkdir -p data/train/ort-web && (cd data/train/ort-web && for file in ort.webgpu.min.js ort-wasm-simd-threaded.jsep.mjs ort-wasm-simd-threaded.jsep.wasm; do
-  curl -sSO "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/$file"; done)
+mkdir -p data/train/ort-web && (cd data/train/ort-web && for file in ort.wasm.min.js ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm; do
+  curl -sSO "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.29.0/dist/$file"; done)
+cp data/train/runtime-build/build/Release/ort-wasm-relaxedsimd-threaded.{mjs,wasm} data/train/ort-web/
 systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PWD" \
   python3 training/phone_test/server.py --model data/train/exports/flare-18-res64 --runtime data/train/ort-web
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage, then reads four seconds of made-up video with 4, 2 and 8 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. Last, if the browser offers a real GPU, it times the float front end there. The decoder is timed keeping 3 candidates, as a phone would run it. It says whether the best combination was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` times one thread count only, and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. Each turn it first checks its output against the export's `check.bin` and stops if it does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates. It takes three turns, reloading itself for each because the runtime fixes its build and thread count when it starts: the fast build on 4 threads, the published build on 4, the fast build on 6. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` runs one turn, `&build=published` forces the published build, and `?auto` starts without the button.
 
-Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), per second of video, with the export as it was before the front end's convolutions went 8-bit:
+Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), per second of video. These runs used runtime 1.22.0, the export before the front end's convolutions went 8-bit, and the loading entries that give wrong output, so read them as the time the work takes, not as the model working:
 
 | CPU threads | Whole model | Front end | Encoder | Decoder |
 | --- | --- | --- | --- | --- |
@@ -223,11 +246,9 @@ Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 
 | 8 | 2,633 ms | 741 ms | 1,567 ms | 325 ms |
 
 - **Four threads is the setting for that phone.** Eight brings in its slow cores and is nearly three times worse.
-- **Its GPU ran the float front end in 299 ms** against 435 ms on four CPU threads, so with the rest on the CPU the whole model would take about 800 ms. The 8-bit convolutions should bring the CPU front end to about the same (scaled from this desktop, not measured on the phone).
-- **The encoder is the phone's slow part:** 7 times slower than on this desktop where the front end is 4 times slower. Its time is 8-bit matrix products.
-- It loads in 3 to 8 s and did not run out of memory. An earlier run with a greedy decoder took 863 ms on four threads. Not measured: an iPhone.
-
-The GPU step has only been checked for correctness here: headless Chrome on this machine offers a software stand-in for a GPU, on which the front end gives the same features as on the CPU and takes 9.7 s per second of video. The page skips such stand-ins.
+- **Its GPU did not pay:** it ran the float front end in 299 ms against 435 ms on four CPU threads, less than the 8-bit convolutions have since saved on the CPU, so the page no longer tries it. `frontend.onnx` stays as the float reference.
+- **The encoder is the phone's slow part:** 7 times slower than on this desktop where the front end is 4 times slower, which is what the runtime build is for.
+- It loaded in 3 to 8 s with the wrong loading. Not measured yet on a phone: the right loading (more memory), the fast build, and an iPhone.
 
 To check the page without a phone, run headless Chrome as its own unit and read the result file:
 

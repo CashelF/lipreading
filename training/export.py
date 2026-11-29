@@ -9,10 +9,12 @@ Writes into ``--output``:
 - ``encoder.onnx``: those features to the text side's states (1, T, D) and CTC log-probabilities
   (1, T, V), in floats. The reference; four times too large for a phone;
 - ``frontend-int8.ort`` and ``encoder-int8.ort``: the same two with every weight matrix stored and
-  multiplied as 8-bit integers, in ONNX Runtime's own format, which the browser reads in place
-  instead of copying each weight. What a phone's CPU runs. The front end's depthwise
-  convolutions are 8-bit too, with value ranges measured on the ``--calibration`` clips: in
-  floats a browser runs them on one thread however many it has;
+  multiplied as 8-bit integers, already optimized and in ONNX Runtime's own format. What a
+  phone's CPU runs. The front end's depthwise convolutions are 8-bit too, with value ranges
+  measured on the ``--calibration`` clips: in floats a browser runs them on one thread however
+  many it has;
+- ``check.bin``: a made-up clip and what the 8-bit graphs give for it here, so a browser can
+  check that it computes the same before anyone trusts its timings;
 - ``decoder.onnx``: states and the tokens so far to the next token's log-probabilities;
 - ``export.json``: sizes and, with ``--shards``, word error rates. Numbers only.
 
@@ -28,6 +30,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -35,6 +38,7 @@ import torch.nn.functional as F
 from training.model import Frontend, LipReader, shrink
 
 OPSET = 17
+CHECK_FRAMES = 50
 
 
 def attention_for_export(module: nn.MultiheadAttention, query, key, value, attn_mask=None, **_):
@@ -146,10 +150,10 @@ def export(model: LipReader, output: Path, calibration: list) -> dict:
         # Every product with a stored weight matrix becomes 8-bit; the other convolutions and
         # attention's products of two activations stay float.
         quantize_dynamic(source, rounded, op_types_to_quantize=['MatMul'], weight_type=QuantType.QInt8)
-        # Saved already optimized, in the runtime's own format: the browser then needs
-        # graphOptimizationLevel 'disabled' and, for the encoder, the session entries
-        # use_ort_model_bytes_directly and use_ort_model_bytes_for_initializers set to '1' (a third
-        # less memory). The front end is small and its 8-bit convolutions do not load that way.
+        # Saved already optimized, in the runtime's own format; the browser loads it with
+        # graphOptimizationLevel 'disabled'. Do not add the session entries that make the runtime use
+        # the file's bytes in place: the browser build frees those bytes after loading, and the
+        # encoder then computes from freed memory (wrong output, nothing raised).
         options = onnxruntime.SessionOptions()
         options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
         options.optimized_model_filepath = str(output / f'{name}-int8.ort')
@@ -157,15 +161,23 @@ def export(model: LipReader, output: Path, calibration: list) -> dict:
         onnxruntime.InferenceSession(str(rounded), options, providers=['CPUExecutionProvider'])
         rounded.unlink()
     calibrated.unlink()
+    # A made-up clip and the 8-bit graphs' answer for it: float32 video (1, CHECK_FRAMES, R, R), then states (1, CHECK_FRAMES, D).
+    video = np.random.default_rng(0).standard_normal((1, CHECK_FRAMES, model.resolution, model.resolution)).astype(np.float32)
+    features = session(output / 'frontend-int8.ort', 1, as_saved=True).run(None, {'video': video})[0]
+    states = session(output / 'encoder-int8.ort', 1, as_saved=True).run(None, {'features': features})[0]
+    (output / 'check.bin').write_bytes(video.tobytes() + states.astype(np.float32).tobytes())
     names = ('frontend.onnx', 'frontend-int8.ort', 'encoder.onnx', 'encoder-int8.ort', 'decoder.onnx')
     return {name: round((output / name).stat().st_size / 1e6, 1) for name in names}
 
 
-def session(path: Path, threads: int = 8):
+def session(path: Path, threads: int = 8, as_saved: bool = False):
+    """``as_saved`` runs the graph exactly as it is in the file, the way the browser loads the 8-bit files."""
     import onnxruntime
 
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = threads
+    if as_saved:
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
     return onnxruntime.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
 
 
@@ -197,6 +209,7 @@ def main():
             if len(calibration) >= 64 * (args.calibration.index(shard) + 1) // len(args.calibration):
                 break
     report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution, 'calibration_clips': len(calibration),
+              'check_frames': CHECK_FRAMES, 'state_width': model.dim,
               'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1),
               'megabytes': export(model, args.output, calibration)}
     if args.shards:
