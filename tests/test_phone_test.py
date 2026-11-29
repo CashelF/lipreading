@@ -32,6 +32,9 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'
     assert json.load(urllib.request.urlopen(address + '/model/export.json')) == {'resolution': 64}
     assert urllib.request.urlopen(address + '/ort/ort.webgpu.min.js').read() == b'// runtime'
+    # Nothing may be kept by the browser's own cache, or a phone can time the model of an earlier export.
+    for path in ('/', '/model/export.json', '/ort/ort.webgpu.min.js'):
+        assert urllib.request.urlopen(address + path).headers['Cache-Control'] == 'no-store'
 
 
 @pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/model/', '/other/export.json'])

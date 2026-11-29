@@ -215,17 +215,20 @@ systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PW
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. Each turn it first checks its output against the export's `check.bin` and stops if it does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates. It takes three turns, on 4, 5 and 3 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` runs one turn and `?auto` starts without the button.
+Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. Each turn it first checks its output against the export's `check.bin` and stops if it does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates. It takes three turns, on 4, 5 and 3 CPU threads, reloading itself for each because the runtime fixes the thread count when it starts; which count is best depends on how many fast cores the phone has. It says whether the best was faster than real time and posts each timing back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=1` runs one turn and `?auto` starts without the button.
 
-Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), the phone model, per second of video. The last run of the day is the one that counts: loaded correctly, output check passed at 0.998, runtime 1.29.0.
+Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), the phone model at 64×64 frames, per second of video, from the two runs that loaded it correctly (output check passed at 0.998, runtime 1.29.0):
 
 | CPU threads | Whole model | Front end | Encoder | Decoder |
 | --- | --- | --- | --- | --- |
-| 4 | 839 ms | 354 ms | 420 ms | 65 ms |
+| 3 | 1,034 ms | 439 ms | 517 ms | 78 ms |
+| 4 | 839 ms and 809 ms | 354 and 329 ms | 420 and 407 ms | 65 and 73 ms |
+| 5 | 2,841 ms | 1,096 ms | 1,447 ms | 298 ms |
 | 6 | 2,998 ms | 1,142 ms | 1,515 ms | 341 ms |
 
 - **It works on the phone.** The browser's output matches the reference, and the model loaded three times in a row at its real size of about 1.1 GB. Loading takes up to 27 s.
-- **Four threads, not more.** Six or eight bring in the phone's slow cores and are three times worse; two take 1.6 s. Three and five are not measured yet.
+- **Four threads exactly.** A fifth lands on one of the phone's slow cores and makes everything three times worse; three take 1.0 s and two 1.6 s.
+- **The 48×48 export is not measured on the phone yet.** The run meant for it timed the 64×64 model again, because the page took the front end and the check file from the browser's own cache. The server now forbids that cache, the page bypasses it, and every result carries the frame size it ran.
 - **The encoder is the phone's slow part:** ten times slower than on this desktop, where the front end is five times slower.
 - **Two earlier runs that day** took 863 ms (greedy decoder) and 935 ms on four threads. They used the loading entries that give wrong output, so they timed the work without the model working; the 8-bit convolutions then took the front end from 435 ms to 354 ms.
 - **Its GPU did not pay:** it ran the float front end in 299 ms, no better than the CPU does now. `frontend.onnx` stays as the float reference.

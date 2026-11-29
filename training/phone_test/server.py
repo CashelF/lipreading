@@ -48,7 +48,9 @@ def handler(model: Path, runtime: Path):
             self.end_headers()
 
         def end_headers(self):
-            self.send_header('Cache-Control', 'no-store' if self.path.split('?')[0] in ('/', '/index.html') else 'max-age=3600')
+            # Nothing may come from the browser's own cache: a phone once timed the model of an earlier export
+            # that way. The page keeps the model itself, under the file's date and size.
+            self.send_header('Cache-Control', 'no-store')
             # An isolated page may use several CPU threads.
             self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
             self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')

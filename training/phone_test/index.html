@@ -47,14 +47,14 @@ async function download(file, label) {
   // Kept in the browser's cache storage under the file's date and size, so a later run or turn does not download again.
   let cache = null, key = null;
   try {
-    const head = await fetch(file, { method: 'HEAD' });
+    const head = await fetch(file, { method: 'HEAD', cache: 'no-store' });
     key = `${new URL(file, location.href).href}?v=${encodeURIComponent(head.headers.get('Last-Modified') + head.headers.get('Content-Length'))}`;
     cache = await caches.open('lipreader-speed-test');
     const kept = await cache.match(key);
     if (kept) return { bytes: new Uint8Array(await kept.arrayBuffer()), kept: true };
     for (const old of await cache.keys()) if (old.url.startsWith(new URL(file, location.href).href)) await cache.delete(old);
   } catch (error) { cache = null; }
-  const response = await fetch(file);
+  const response = await fetch(file, { cache: 'no-store' });
   if (!response.ok) throw new Error(`${file}: ${response.status}`);
   const total = Number(response.headers.get('Content-Length'));
   const bytes = new Uint8Array(total);
@@ -110,8 +110,9 @@ async function main() {
   for (const one of done) row(named(one.threads), `${one.total} ms per second of video`);
   document.getElementById('numbers').hidden = false;
   try {
-    const made = await (await fetch('model/export.json')).json();
+    const made = await (await fetch('model/export.json', { cache: 'no-store' })).json();
     const size = made.resolution;
+    result.frame_size = size;
     // One file at a time, each dropped once the runtime has its own copy: the encoder alone is a third of a gigabyte.
     let megabytes = 0, waited = 0, loading = 0, keptModel = false;
     const load = async (file, label, options) => {
@@ -138,7 +139,7 @@ async function main() {
     if (!turn) row('Load', `${result.load_s} s`);
     // Does this browser compute what the export computed? A made-up clip and the expected states come with the model.
     say('Checking the output…');
-    const check = new Float32Array((await (await fetch('model/check.bin')).arrayBuffer()));
+    const check = new Float32Array((await (await fetch('model/check.bin', { cache: 'no-store' })).arrayBuffer()));
     const pixels = made.check_frames * size * size, width = made.state_width;
     const known = await frontend.run({ video: new ort.Tensor('float32', check.slice(0, pixels), [1, made.check_frames, size, size]) });
     const got = await (await encoder.run({ features: known.features })).states.getData();
@@ -197,7 +198,7 @@ async function main() {
   if (!(await report(result))) document.getElementById('status').textContent = 'Done, but the numbers could not be sent back. Please send a screenshot.';
   button.disabled = false;
 }
-fetch('model/export.json').then((response) => response.json()).then((made) => {
+fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json()).then((made) => {
   const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'decoder.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
   document.getElementById('size').textContent = `about ${Math.round(megabytes)}`;
 }).catch(() => null);
