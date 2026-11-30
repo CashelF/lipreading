@@ -223,9 +223,9 @@ tailscale serve --bg --https=8453 http://127.0.0.1:8471
 Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. It runs the model in a worker on four CPU threads, as an app would, and takes two turns, reloading itself in between:
 
 1. **The model alone.** It first checks its output against the export's `check.bin`, the encoder's states and the decoder's scores, and stops if either does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates.
-2. **The model with face tracking beside it.** MediaPipe's face landmarks run on a 640×480 picture of a stock portrait 25 times a second, on the page's own thread and the GPU, while the same timing repeats. It reports the frames a second face tracking reached by itself and during the model's work.
+2. **The model with face tracking beside it.** On the page's own thread and the GPU, a 640×480 picture of a stock portrait is drawn 25 times a second, as an app grabs each camera frame and cuts the mouth out of it, and on every third frame MediaPipe's face landmarks find where the mouth is. Meanwhile the same timing repeats. It reports the frames and the fixes a second that face tracking reached by itself and during the model's work.
 
-The verdict is whether both keep up at once: the model faster than real time and face tracking at 24 frames a second or more. The first turn also records whether the browser offers WebNN, the interface to a phone's neural processor, and for which devices; the model does not use it. Each turn's numbers are posted back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=N` tries another thread count and `?auto` starts without the button.
+The verdict is whether both keep up at once: the model faster than real time, at least 24 frames handled and at least 7.5 fixes a second. Eight fixes a second is an assumption about what keeps a crop on a slowly moving mouth, not something measured; landmarks on every frame are out of reach on the phone below even with nothing beside them. The first turn also records whether the browser offers WebNN, the interface to a phone's neural processor, and for which devices; the model does not use it. Each turn's numbers are posted back; the server appends them to `phone-results.jsonl` in the export folder. No camera is used and nothing but timings and the browser's name is recorded. `?threads=N` tries another thread count and `?auto` starts without the button.
 
 Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 7xx GPU, 8 GB of memory or more), the phone model at 64×64 frames, per second of video, from the two runs that loaded it correctly (output check passed at 0.998, runtime 1.29.0):
 
@@ -235,6 +235,18 @@ Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 
 | 4 | 839 ms and 809 ms | 354 and 329 ms | 420 and 407 ms | 65 and 73 ms |
 | 5 | 2,841 ms | 1,096 ms | 1,447 ms | 298 ms |
 | 6 | 2,998 ms | 1,142 ms | 1,515 ms | 341 ms |
+
+Measured 2026-11-30 on the same phone, with the model in a worker, both output checks passing and landmarks on every frame, which is how the page ran them that day:
+
+| | Whole model | Front end | Encoder | Decoder | Face landmarks |
+| --- | --- | --- | --- | --- | --- |
+| The model alone | 769 ms | 333 ms | 396 ms | 40 ms | — |
+| With landmarks on every frame beside it | 919 ms | 409 ms | 477 ms | 33 ms | 16 a second, 62 ms each |
+
+- **The model keeps up even then:** 0.92 s per second of video with face tracking taking all the time it can get.
+- **Landmarks on every frame do not, with or without the model:** one fix takes 34 ms on that phone with the model idle, so 25 a second is at its limit alone and falls to 16 beside the model. The page now asks for what an app needs instead, a fix on every third frame; that is not measured on the phone yet.
+- **The decoder** went from about 70 ms to 40 ms with its work on the clip done once.
+- **The browser offers no WebNN,** so a web page cannot reach that phone's neural processor.
 
 - **It works on the phone.** The browser's output matches the reference, and the model loaded three times in a row at its real size of about 1.1 GB. Loading takes up to 27 s.
 - **Four threads exactly.** A fifth lands on one of the phone's slow cores and makes everything three times worse; three take 1.0 s and two 1.6 s.
