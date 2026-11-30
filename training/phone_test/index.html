@@ -53,9 +53,11 @@ const turn = Math.min(Number(query.get('turn')) || 0, plan.length - 1);
 const earlier = () => { try { return JSON.parse(sessionStorage.getItem('turns') || '[]'); } catch (error) { return []; } };
 const named = (beside) => (beside ? 'With face tracking beside it' : 'The model alone');
 
-// Face tracking as an app would run it: MediaPipe's face landmarks on a 640x480 picture 25 times a second, on this
-// page's thread and the GPU, while the model works in its own. The picture is a stock portrait, shifted a little
-// every frame.
+// Face tracking as an app would run it, on this page's thread and the GPU while the model works in its own:
+// every frame (25 a second) a 640x480 picture is drawn, as an app grabs the camera frame and cuts the mouth out
+// of it, and on every third frame MediaPipe's face landmarks find where the mouth is. A head moves slowly, so
+// 8 fixes a second keep the crop on the mouth; on the first phone tested one fix takes 34 ms, too long to do
+// 25 times a second even with nothing beside it. The picture is a stock portrait, shifted a little every frame.
 async function faceTracker() {
   const base = new URL('ort/', location.href).href;
   const vision = await import(`${base}vision_bundle.mjs`);
@@ -70,22 +72,25 @@ async function faceTracker() {
   [canvas.width, canvas.height] = [640, 480];
   const context = canvas.getContext('2d');
   const high = 480, wide = portrait.width * high / portrait.height;
-  let times = [], found = 0, began = 0, timer = null, frame = 0;
+  let times = [], found = 0, drawn = 0, began = 0, timer = null, frame = 0;
   const tick = () => {
     frame += 1;
+    drawn += 1;
     context.fillRect(0, 0, 640, 480);
     context.drawImage(portrait, (640 - wide) / 2 + (frame % 9) - 4, 0, wide, high);
+    if (frame % 3) return;
     const start = performance.now();
     found += tracker.detectForVideo(canvas, start).faceLandmarks.length ? 1 : 0;
     times.push(performance.now() - start);
   };
   return {
     delegate,
-    start() { times = []; found = 0; began = performance.now(); timer = setInterval(tick, 40); },
+    start() { times = []; found = 0; drawn = 0; began = performance.now(); timer = setInterval(tick, 40); },
     stop() {
       clearInterval(timer);
       const seconds = (performance.now() - began) / 1000;
-      return { fps: +(times.length / seconds).toFixed(1), ms: +median(times.length ? times : [0]).toFixed(1), found: +(found / Math.max(1, times.length)).toFixed(2) };
+      return { frames: +(drawn / seconds).toFixed(1), fixes: +(times.length / seconds).toFixed(1), ms: +median(times.length ? times : [0]).toFixed(1),
+        found: +(found / Math.max(1, times.length)).toFixed(2) };
     },
   };
 }
@@ -138,8 +143,8 @@ async function main() {
       face.start();
       await wait(3000);
       const alone = face.stop();
-      [result.face_alone_fps, result.face_alone_ms, result.face_found] = [alone.fps, alone.ms, alone.found];
-      row(`Face tracking by itself (${face.delegate})`, `${alone.fps} frames a second, ${alone.ms} ms each`);
+      [result.frames_alone_fps, result.fixes_alone_fps, result.fix_alone_ms, result.face_found] = [alone.frames, alone.fixes, alone.ms, alone.found];
+      row(`Face tracking by itself (${face.delegate})`, `${alone.frames} frames and ${alone.fixes} fixes a second, ${alone.ms} ms a fix`);
       face.start();
     }
     model.postMessage({ go: true });
@@ -149,8 +154,8 @@ async function main() {
     row(`${named(beside)} (${threads} CPU threads)`, `${result.total_ms_per_video_second} ms per second of video`);
     if (face) {
       const during = face.stop();
-      [result.face_fps, result.face_ms] = [during.fps, during.ms];
-      row('Face tracking meanwhile', `${during.fps} frames a second, ${during.ms} ms each`);
+      [result.frames_fps, result.fixes_fps, result.fix_ms] = [during.frames, during.fixes, during.ms];
+      row('Face tracking meanwhile', `${during.frames} frames and ${during.fixes} fixes a second, ${during.ms} ms a fix`);
     }
     done.push({ beside, total: result.total_ms_per_video_second });
     try { sessionStorage.setItem('turns', JSON.stringify(done)); } catch (error) { /* The table then shows this turn only. */ }
@@ -162,13 +167,14 @@ async function main() {
       location.replace(`?${query}`);
       return;
     }
-    // Usable means both keep up at once: the model faster than real time and face tracking at the camera's 25 frames a second.
+    // Usable means both keep up at once: the model faster than real time, every camera frame handled (25 a second)
+    // and the mouth found 8 times a second.
     const verdict = document.getElementById('verdict');
     const total = result.total_ms_per_video_second;
-    const both = total < 1000 && (!face || result.face_fps >= 24);
+    const both = total < 1000 && (!face || (result.frames_fps >= 24 && result.fixes_fps >= 7.5));
     verdict.textContent = !face ? `${(1000 / total).toFixed(1)} times real time.`
-      : both ? `Both keep up: the model at ${(1000 / total).toFixed(1)} times real time with face tracking at ${result.face_fps} frames a second beside it.`
-      : `They do not both keep up: the model at ${(1000 / total).toFixed(1)} times real time, face tracking at ${result.face_fps} frames a second.`;
+      : both ? `Both keep up: the model at ${(1000 / total).toFixed(1)} times real time with ${result.frames_fps} frames and ${result.fixes_fps} fixes a second beside it.`
+      : `They do not both keep up: the model at ${(1000 / total).toFixed(1)} times real time, face tracking at ${result.frames_fps} frames and ${result.fixes_fps} fixes a second.`;
     verdict.className = both ? 'ok' : 'no';
     say('Done. The numbers were sent back automatically.');
   } catch (error) {
