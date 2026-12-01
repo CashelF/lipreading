@@ -17,9 +17,12 @@ button:disabled { opacity: .5; }
 .modes button { margin: 0; padding: 6px 14px; background: none; color: var(--ink); }
 .modes button.on { background: var(--ink); color: var(--bg); }
 .views { display: flex; gap: 12px; align-items: flex-end; margin: 12px 0 0; }
-figure { margin: 0; min-width: 0; }
+figure { margin: 0; }
+/* The picture takes the width the mouth frame leaves, so both fit a phone. */
+figure:first-child { flex: 1 1 0; min-width: 0; max-width: 420px; }
+figure:last-child { flex: none; width: 132px; }
 figcaption { color: var(--ink2); font-size: 12px; }
-.stage { position: relative; max-width: 420px; }
+.stage { position: relative; }
 video { display: block; width: 100%; border-radius: 8px; background: #000; min-height: 120px; }
 #marks { position: absolute; inset: 0; width: 100%; height: 100%; }
 #mouth { display: block; width: 132px; height: 132px; border-radius: 8px; background: #000; image-rendering: pixelated; }
