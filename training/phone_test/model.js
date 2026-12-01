@@ -29,7 +29,12 @@ async function download(base, file, label) {
     bytes.set(part.value, done);
     done += part.value.length;
     const percent = Math.floor(done / total * 10) * 10;
-    if (percent !== shown) { shown = percent; postMessage({ show: `Downloading ${label}: ${percent}%` }); }
+    if (percent !== shown) {
+      shown = percent;
+      // Shown on the page at every tenth; for a large file also sent back at every fifth, so a run that stops
+      // part way says how far it got.
+      postMessage(total > 5e7 && percent % 20 === 0 ? { say: `Downloading ${label}: ${percent}%` } : { show: `Downloading ${label}: ${percent}%` });
+    }
   }
   if (cache) await cache.put(key, new Response(bytes)).catch(() => null);
   return { bytes, kept: false };
@@ -69,9 +74,11 @@ async function work({ base, threads }) {
     waited += performance.now() - start;
     megabytes += fetched.bytes.length / 1e6;
     keptModel = keptModel || (file.includes('encoder') && fetched.kept);
+    if (fetched.bytes.length > 5e7) say(`Loading ${label}…`);
     start = performance.now();
     const session = await ort.InferenceSession.create(fetched.bytes, options);
     loading += performance.now() - start;
+    if (fetched.bytes.length > 5e7) say(`Loaded ${label}.`);
     fetched = null;
     return session;
   };

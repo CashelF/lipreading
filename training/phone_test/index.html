@@ -24,7 +24,7 @@ th { color: var(--ink2); font-weight: 500; }
 <body>
 <main>
   <h1>Lipreader speed test</h1>
-  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it checks that this browser computes the right output and times the model twice, alone and with face tracking running beside it, reloading itself in between: about two minutes. Keep the screen on and leave this tab in front.</p>
+  <p>Runs the small lipreading model in this browser on made-up video. No camera is used. It downloads <span id="size">a few hundred</span> MB once and keeps it on this device, so use Wi-Fi. Then it checks that this browser computes the right output and times the model twice, alone and with face tracking running beside it, reloading itself in between: about two minutes. Leave this tab in front; the page asks the phone to keep its screen on.</p>
   <button id="go">Start</button>
   <p id="status"></p>
   <p id="verdict"></p>
@@ -106,9 +106,15 @@ async function neuralDevices() {
   return offered.join(' ') || 'none';
 }
 
+// A phone that dims its screen stops the download, so ask it to stay awake while the test runs.
+let awake = null;
+const stayAwake = async () => { try { awake = await navigator.wakeLock.request('screen'); } catch (error) { awake = null; } };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && document.getElementById('go').disabled) stayAwake(); });
+
 async function main() {
   const button = document.getElementById('go');
   button.disabled = true;
+  await stayAwake();
   const beside = plan[turn];
   const result = { agent: navigator.userAgent, cores: navigator.hardwareConcurrency || null, device_memory_gb: navigator.deviceMemory || null, threads, face_tracking: beside };
   const done = turn ? earlier() : [];
