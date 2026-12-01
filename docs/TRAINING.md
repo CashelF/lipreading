@@ -42,7 +42,7 @@ The steps, each a script in `training/`:
 4. **Stage 2** (`train.py --init`, optional): everything behind the front end is trained together, starting from stage 1, to give what FLARE's whole encoder gave while still reading text. With `--keep-layers` it does so with fewer encoder layers. It has not paid off yet ([results](#results-so-far)), so the phone model below skips it.
 5. **Export** (`export.py`): the files a browser runs, with 8-bit weights, and their word error rate.
 6. **Phone test** (`phone_test/`): a page that times the exported model in a phone's browser.
-7. **Live page** (`phone_test/live.html`): reads lips from the camera with the exported model, all in the browser.
+7. **Live page** (`phone_test/live.html`): reads lips from the camera, or from a face in a video file, with the exported model, all in the browser.
 
 **What did not work** (2026-11-27 and 28; logs in `data/train/archive/`): training on text alone, with or without audio targets (dev WER never under 100% in 2,800 video-hours); a small encoder trained from scratch to copy FLARE's output (40M model, best dev WER 74%); FLARE's first six layers frozen with a Conformer above them (146M, best 67%); six layers picked evenly from the 18 and trained from FLARE's weights; a per-layer target for each kept layer in stage 2 (no better than the final output alone); training all 18 layers in stage 2 (after its 2,400 video-hours, 29.7% dev WER and 29.7% on the 600 held-out clips, against stage 1's 28.8% and 28.9%); a text side twice as wide in stage 1 (`--dim 512`, 100M parameters in place of 26M: 28.2% dev and 28.5% held-out, a gain inside the noise for 74M more parameters); switching off the least useful hidden units of every FLARE layer (a quarter of them takes dev WER from 30.4% to 40.5% before any retraining, half to 68%); running FLARE's upper layers on every other frame (the top three alone take it from 29.7% to 39.3%); re-ranking the model's 20 best candidate sentences with a small language model (SmolLM2 135M and 360M, GPT-2, DistilGPT-2: 28.6–28.9% on 600 held-out clips against 28.8% without, because the right sentence is rarely among the candidates). The two from-scratch encoder runs also collapsed after about 88,000 steps at a learning rate of 4e-4 or more: their losses jumped back to the untrained level.
 
@@ -192,7 +192,7 @@ The export packages live in a folder of their own: the app runs from the model e
 - **`check.bin`:** a made-up clip, the states the 8-bit graphs give for it, and the decoder's scores for a fixed start of a sentence, so a browser can check that it computes the same from the first graph to the last.
 - **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so create each session with `graphOptimizationLevel: 'disabled'` and nothing else. Do not add the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers`: the browser build frees the file's bytes after loading, and the encoder then computes from freed memory. It raises nothing, takes the same time and gives wrong output (it matched the reference at 0.02 where the right loading matches at 0.998). This guide recommended those entries from 2026-11-28 morning until that evening, and the 0.7 GB of memory reported with them was wrong: the model needs about 1.1 GB, 1.3 GB while loading.
 - **`pieces.json`:** the vocabulary's word pieces by id. A page joins an utterance's pieces, turns every `▁` into a space and trims.
-- **Left to the page:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the search over candidate sentences is `LipReader.search`. The [live page](#live-page) does both in JavaScript.
+- **Left to the page:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`). The [live page](#live-page) does that in JavaScript and takes its words from the encoder's CTC scores; `memory.onnx` and `decoder.onnx` are for a page that reads whole clips with `LipReader.search`.
 
 Measured 2026-11-29 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly, the model in a worker), for the 64×64 export loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video. The phone model, reading 48×48 frames, takes about 100 ms on four threads.
 
@@ -282,21 +282,60 @@ Without `--password-store=basic` Chrome waits three minutes on this machine befo
 
 ## Live page
 
-`https://<machine's Tailscale name>:8453/live`, from the phone test's server. One button turns on the camera and loads the model (the same download and output checks as the speed test); then press Start, say a sentence facing the camera, and press Stop. The words appear as a draft while the camera is on and move to the list below at Stop. The camera picture, the mouth frames and the words stay in the browser, and no sound is captured. The page posts numbers only: pass times, frame and fix rates, the browser's name.
+`https://<machine's Tailscale name>:8453/live`, from the phone test's server. It reads lips with the exported model from the device's camera or from one face in a video file. The picture, the mouth frames and the words stay in the browser, and no sound is used: a video plays muted. The page posts numbers only: read times, picture and fix rates, the browser's name.
 
-- **Camera to mouth frames (`mouth.js`),** on the page's thread. It does what `backend/preprocessing.py` does, with MediaPipe's face landmarks in place of FAN: on every third camera frame the eye corners and the point under the nose, averaged over the last four fixes, set the turn, scale and shift onto the average face; every frame is drawn through that onto the 88×88 square around the mouth, made grey, shrunk to the model's frame size the way `training.model.shrink` does, and normalized. The square is shown on the page as "What the model reads". The app averages landmarks over the next 12 frames; a live page cannot see ahead, so it averages the last 12.
-- **25 frames a second.** A camera frame fills every place on the model's 25-a-second grid that has come due since the frame before: a 30-a-second camera loses one frame in six and a slower one repeats frames.
-- **Mouth frames to words (`reading.js`, in the worker `live.js`).** Each pass reads the whole utterance so far: the front end runs only on frames it has not settled (it sees two frames either side of each), the encoder on all of them, then `LipReader.search` in JavaScript, keeping 3 candidates and rescoring them with the CTC head. A pass starts when the one before ends, with the frames that arrived meanwhile, so the draft falls further behind as the utterance grows. An utterance ends at Stop or at 16 seconds, the longest the model learned from; the page then starts the next one.
-- **Nothing checks that anyone is speaking.** The app's speech gate is not in the page: while Start is on, a still mouth gets words too.
+- **Camera:** one button turns on the camera and loads the model (the same download and output checks as the speed test). Press Start and speak. Words appear in grey and turn black as they settle; a pause ends the paragraph. Stop ends the reading.
+- **Video file:** choose a file. The page marks every face in the picture showing; click one, and the video plays while that person's words are written under it with the time they were said. If that face leaves the picture the video stops and asks for it again. The video waits whenever reading falls behind, so no frame is skipped on a slow device.
 
-Checked 2026-11-30:
+Three threads share the work:
 
-- **`reading.js` against the Python pipeline,** on the first 109 held-out clips, in ONNX Runtime Web under Node: 37.3% of words wrong where the native runtime with `LipReader.search` keeping 3 gets 37.0%, and 37.5% when the frames arrive 15 at a time as they do live.
-- **`mouth.js` against the app's crops,** on the eight local example recordings (`data/speaking-examples`), the same pictures through both: the page's frames are within 0.6% of the app's scale and half a pixel (of 48) of its position, and match them at 0.98 to 0.99 for speech and stillness, 0.92 to 0.94 when the head moves. The model's words from the two differ by 30% on the four speech recordings. That is the model, not the crop: moving the app's own frames a third of a pixel changes 25% to 32% of its words there, and feeding it the same frames in parts changes 19%. Those recordings have no reference text, so none of this is an accuracy.
-- **The page itself,** in headless Chrome 154 on this machine with one of those recordings as the camera and four threads: both output checks pass, a pass over 7 seconds of video takes 0.5 s (33 to 39 drafts in 7 seconds) and the final words come 0.5 to 1 s after Stop.
-- **Not measured on a phone.** From the [phone test](#phone-test)'s times a pass there should take about 0.56 s per second of the utterance so far (the encoder and decoder on all of it, the front end on what is new): the draft of a 5-second sentence about 3 s behind.
+- **The page (`live.html`)** takes each picture the camera or the video shows and puts it on the model's grid of 25 frames a second: a picture fills every place that has come due since the one before, by the wall clock for a camera and by the video's own clock for a file.
+- **The eyes (`eyes.js`, `mouth.js`), a worker,** find the face and cut the mouth out as `backend/preprocessing.py` does, with MediaPipe's face landmarks in place of FAN: on every third picture the eye corners and the point under the nose, averaged over the last four fixes, set the turn, scale and shift onto the average face; every picture is drawn through that onto the 88×88 square around the mouth, made grey, shrunk to the model's frame size the way `training.model.shrink` does, and normalized. The app averages landmarks over the next 12 frames; a live page cannot see ahead, so it averages the last 12. A face much smaller than the picture is looked for in a square three faces wide around where it was, because MediaPipe misses faces that fill little of what it is shown; for the same reason the faces to pick from are searched for in the whole picture and then in squares of it.
+- **The model (`live.js`, `reading.js`), a worker,** reads the frames as they arrive.
 
-`tests/test_live_page.py` holds the page's frame shrinking, alignment, CTC score and search to the Python they copy; it needs Node. To run the page without a camera, give Chrome a `.y4m` file as one (add `--remote-debugging-port` to press its buttons):
+**How it reads (`reading.js`).** The words are the CTC head's, not the decoder's: wherever the head's likeliest output is a piece and not the piece before. Each read runs the front end on the new frames and the encoder on everything not settled yet.
+
+- **Nobody speaking:** the head is blank, nothing is written, and all but the last 20 frames are let go.
+- **A pause** of 30 frames after the last piece ends the paragraph.
+- **Settling:** a word stays unsettled, and is read again with all that follows, for as long as the device can afford; then everything up to the start of a word is settled and not read again, except as context. The unsettled span is 15 frames divided by the device's speed (seconds of work per second of video): 6 seconds on a desktop, about one on a phone.
+- **Pace:** a read starts only when the video that arrived since the last one pays for it at 90% of real time, so a device never falls further behind; whatever it can afford beyond the unsettled frames goes to up to 3 seconds of settled frames before them, as context.
+
+**Why not the decoder.** `LipReader.search` writes a sentence for any video. On 120 held-out clips (not among the 600 above; the decoder gets 36.7% of their words wrong, the CTC head 38.4%):
+
+| Video | Decoder, as the page first read | CTC head |
+| --- | --- | --- |
+| The clip as it is | 36.7% | 38.4% |
+| A still mouth for 2 s after it | 88.0%, a repeated phrase in 21 clips | 41.3%, none |
+| A still mouth for 2 s before and after | 110.5%, in 28 clips | 42.5%, none |
+| A still mouth alone, 4 s | 10 words a clip | no words |
+| Every other frame missing (the first 60 of the clips, 32.4% and 35.9% as they are) | 53.1% | 53.0% |
+
+- **Quiet video:** on the four local recordings of a quiet face (two still, two with the head moving) the decoder wrote 24 to 28 words each and the CTC head none; on the four of speech the head marks one stretch, from the first word to the last.
+- **The price:** read whole, the CTC head gets 33.5% of words wrong on the 600 held-out clips where the decoder gets 31.5%.
+- **Tried and not kept:** giving the decoder only the encoder's states where the head found speech (with a still mouth after the speech it runs on to its limit: 185%); scoring the decoder's candidates with the head while they grow (a few invented pieces cost little over many quiet frames: 77% with 2 s of still mouth after, where the plain search gets 80% on those 60 clips); reading each stretch of speech again by itself with the decoder (36.5% to 40.2% across the rows above, the best accuracy, but two reads of every frame); telling speech from quiet by how much the mouth frames change (camera noise changes them as much as lips do).
+
+**What a device can afford** decides the rest. The phone above needs about 0.7 s for one read of a second of video, so it can read each frame once and little more. The page as first built read the whole utterance again at every pass and cut it only at 16 seconds. Cashel's phone run of it on 2026-11-30, a minute of talking without pressing Stop: each read of 16 seconds took 10 to 17 s (the encoder 8 to 9 s, the decoder up to 5 s on run-on text), the last words came 34 s after Stop, and the page's thread, busy with face tracking and cutting, handled only 9 to 14 camera pictures a second. That last number matters most for accuracy: see the table's last row.
+
+Measured 2026-11-30 with `reading.js` itself in ONNX Runtime Web under Node, on the same 120 clips, the frames arriving at the pace of the video and every read taking as long as it would on the device (per second of video: 0.1 s for a desktop, 0.67 s for the phone, and 0.26 s as a laptop between them):
+
+| Device | The clip by itself | Five clips with 1.8 s of still mouth between | Words appear after they are said | Work per second of video |
+| --- | --- | --- | --- | --- |
+| Desktop | 41.2% | 44.7% | 0.6 s (median) to 2.1 s | 0.4 to 0.5 s; 0.25 s when quiet |
+| Laptop | 42.8% | 45.3% | 1.4 to 2.8 s | 0.8 s |
+| Phone | 40.8% | 44.9% | 2.7 s to 7.1 s | 0.9 s, also when quiet |
+
+- **No words on quiet video and no repeated phrases:** the 20 still-mouth streams and the four quiet recordings got no words on any device; at most one of the 120 clips had a phrase twice.
+- **Reading as it arrives costs about 3 points** against the head's own 38.4% on whole clips, and 4 to 6 against the decoder's 36.7%, which only holds when nothing but the speech is in the video. An earlier rule that settled every word a second after it was said cost 5 to 15.
+- **The phone stays busy** even when nobody speaks: it has nothing cheap to tell quiet from speech with, so it reads everything once. The app's speaking detector (Light-ASD) is the piece that would let a phone read only speech; it is not in the page.
+
+Checked the same day in headless Chrome 154 on this machine, four threads:
+
+- **Camera,** fed a local recording of a quiet face, then one of speech, then quiet again: no words during the quiet, grey words once the speech starts, the paragraph closed at the pause, nothing after it, and Stop answered in 0.25 s. Face tracking takes 38 ms a fix in the worker and the cut 0.3 ms; no picture was lost.
+- **Video,** a file with a still portrait and that speech recording side by side: both faces are marked; the speaking one gives its words at 0:02, where the speech starts, and the portrait gives none. The portrait's face is small in the picture, and MediaPipe did not find it before the squares.
+- **`mouth.js` against the app's crops** (measured before the eyes moved to a worker; the cutting code is the same): on the eight local example recordings the page's frames are within 0.6% of the app's scale and half a pixel (of 48) of its position, and match them at 0.98 to 0.99 for speech and stillness, 0.92 to 0.94 when the head moves.
+- **Not measured on a phone since the rebuild.** Open there: whether the camera now holds 25 pictures a second with the eyes in a worker, and what the cut costs (it reads pixels back from the GPU).
+
+`tests/test_live_page.py` holds the page's frame shrinking and alignment to the Python they copy and the reader's rules on a made-up model; it needs Node. To run the page without a camera, give Chrome a `.y4m` file as one (add `--remote-debugging-port` to press its buttons):
 
 ```bash
 google-chrome --headless=new --password-store=basic --use-mock-keychain --user-data-dir="$(mktemp -d)" \

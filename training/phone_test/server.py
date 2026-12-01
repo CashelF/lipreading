@@ -4,8 +4,8 @@
     python3 training/phone_test/server.py --model data/train/exports/<name> --runtime data/train/ort-web
 
 ``/`` is the speed test: it downloads the exported files and times them in the browser on made-up
-video. ``/live`` reads lips from the device's camera with them; the picture and the words stay in
-the browser. Both post numbers back, which are appended to ``phone-results.jsonl`` in the model
+video. ``/live`` reads lips with them, from the device's camera or from a face in a video file; the
+picture and the words stay in the browser. Both post numbers back, which are appended to ``phone-results.jsonl`` in the model
 folder: timings and the browser's name, nothing else. ``--runtime`` holds the files of
 onnxruntime-web and MediaPipe (docs/TRAINING.md). It listens on localhost only. A phone needs
 HTTPS, which Tailscale gives the tailnet: ``tailscale serve --bg --https=8453 http://127.0.0.1:8471``.
@@ -17,9 +17,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The two pages, the worker each runs the model in (model.js, live.js) and what those share.
+# The two pages, the worker each runs the model in (model.js, live.js), the live page's face worker (eyes.js) and
+# what those load.
 PAGES = {'': 'index.html', 'index.html': 'index.html', 'live': 'live.html', 'model.js': 'model.js', 'live.js': 'live.js',
-         'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
+         'eyes.js': 'eyes.js', 'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
 
 
 def handler(model: Path, runtime: Path):
