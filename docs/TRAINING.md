@@ -38,7 +38,7 @@ The steps, each a script in `training/`:
 
 1. **Extract features** (`extract_features.py`): FLARE runs once over every clip.
 2. **Stage 1** (`train.py`): the text side learns to read FLARE's whole encoder, which stays frozen. Training reads the encoder's stored output, so no FLARE layer runs.
-3. **A cheaper front end** (`train_frontend.py`): the front end learns to work from 64×64 frames instead of 88×88.
+3. **A cheaper front end** (`train_frontend.py`): the front end learns to work from 48×48 frames instead of 88×88 (64×64 for devices faster than a phone).
 4. **Stage 2** (`train.py --init`, optional): everything behind the front end is trained together, starting from stage 1, to give what FLARE's whole encoder gave while still reading text. With `--keep-layers` it does so with fewer encoder layers. It has not paid off yet ([results](#results-so-far)), so the phone model below skips it.
 5. **Export** (`export.py`): the files a browser runs, with 8-bit weights, and their word error rate.
 6. **Phone test** (`phone_test/`): a page that times the exported model in a phone's browser.
@@ -53,18 +53,19 @@ Measured 2026-11-28. Held-out WER is on VoxCeleb2 speakers that nothing here tra
 | --- | --- | --- | --- | --- |
 | FLARE with its 7B LLM, lip stream only, beam 30 | 7.6B parameters | 23.7% (22–26%) | 29.5% (25–34%) | — |
 | Stage 1: FLARE's whole encoder + text side | 355M | 28.9% (27–31%) | 34.5% (31–39%) | 28.8% |
-| **The phone model:** stage 1 with the [64×64 front end](#a-cheaper-front-end), [exported](#export-for-the-browser) with 8-bit weights | 355M, 391 MB to download | 30.6% (29–32%) | — | — |
-| The same in 32-bit floats | 355M, 1.4 GB | 29.9% (28–32%) | 36.0% (32–40%) | — |
+| **The phone model:** stage 1 with the [48×48 front end](#a-cheaper-front-end), [exported](#export-for-the-browser) with 8-bit weights | 355M, 391 MB to download | 32.0% (30–34%) | — | — |
+| The same reading 64×64 frames, for faster devices | 355M, 391 MB to download | 30.6% (29–32%) | — | — |
+| The 64×64 one in 32-bit floats | 355M, 1.4 GB | 29.9% (28–32%) | 36.0% (32–40%) | — |
 | Stage 2, 12 layers kept (0 1 5 6 7 9 11 12 13 14 15 17) | 250M | — | 43.5% (40–48%) | 38.6% |
 | Stage 2, 9 layers kept (0 6 7 9 11 12 13 15 17) | 198M | — | 51.4% (47–56%) | 47.9% |
 
 - **Taking out the language model costs about 5 points.** 28.9% against 23.7% on the same 600 clips is 22% more errors, in a model 20 times smaller. The FLARE paper reports the same relative gap between its own small decoder and the LLM (15.9% against 13.2% on LRS3).
-- **The 64×64 front end costs 1 point and 8-bit arithmetic 0.7**, so the phone model is 6.9 points behind FLARE.
+- **Smaller frames and 8-bit arithmetic cost the rest.** Reading 64×64 frames costs 1 point and 8-bit arithmetic 0.7; going on to 48×48 costs 1.4 more. So the phone model is 8.3 points behind FLARE and the 64×64 one 6.9.
 - **Dropping layers costs accuracy and saves little.** After a full 2,400-hour stage 2, 12 of the 18 layers score 43.5% where all 18 score 34.5%, and 9 score 51.4%. A layer is 17M parameters but about 3% of the compute.
 - **Compute is in the front end.** Per second of video, in 32-bit floats through ONNX Runtime Web on one CPU thread of this machine: front end 508 ms at 88×88, 301 ms at 64×64, 204 ms at 48×48; one FLARE layer 19 ms; one text-side layer 2 ms. On the GPU the front end is 63% of the encoder side.
 - **8-bit weights are required in a browser.** In floats the model needs 4 GB of memory there; in 8 bits about 1.1 GB, and it runs faster.
-- **It runs in a browser eight times faster than real time on this desktop:** 0.12 s per second of video on four CPU threads ([measured in Chrome](#export-for-the-browser)).
-- **On a real phone it works and is just faster than real time:** an Android phone loads it, passes the output check and takes 0.84 s per second of video on four threads, half of it encoder ([the phone test](#phone-test)). That leaves little room for face tracking beside it.
+- **It runs in a browser about ten times faster than real time on this desktop:** 0.10 s per second of video on four CPU threads for the phone model, 0.12 s for the 64×64 one ([measured in Chrome](#export-for-the-browser)).
+- **On a real phone it works in real time beside face tracking:** an Android phone loads the phone model, passes the output checks and takes 0.66 s per second of video on four threads while face tracking keeps up beside it; the 64×64 one takes 0.77 s alone ([the phone test](#phone-test)). Cashel chose 48×48 for phones on 2026-11-30 for that margin.
 
 ## Extract features
 
@@ -76,7 +77,7 @@ FLARE runs once over every clip and saves what training reads:
 ```
 
 - **Output:** one folder per clip shard, plus `encoder.pt` (FLARE's encoder weights, which every model starts from). For every video frame it holds FLARE's lip front-end output (`front.npy`, the small model's input) and FLARE's encoder output (`teacher.npy`, its target), each 768 values standardized per frame and stored as int8. `index.json` lists each clip's key, transcript and frame count. `frontend.pt` holds the front end's weights and frame size, which every trained checkpoint keeps.
-- **With `--frontend data/train/frontends/res64/frontend.pt`** the stored input comes from that [cheaper front end](#a-cheaper-front-end) at its frame size, into a second features folder; the target is still FLARE's output at full size. Stage 2 on that folder trains the model behind the front end it will ship with.
+- **With `--frontend data/train/frontends/res48/frontend.pt`** the stored input comes from that [cheaper front end](#a-cheaper-front-end) at its frame size, into a second features folder; the target is still FLARE's output at full size. Stage 2 on that folder trains the model behind the front end it will ship with.
 - **Cost:** 131 MB per video-hour (about 320 GB for the pilot). The AVYT shards ran at about 1,000 times real time on this GPU; the VoxCeleb2 shards were far slower while the machine was short of memory. Finished shards are skipped on a rerun.
 - **Memory:** about 40 GB with the default 8 workers. Start it with a cap (`systemd-run --property=MemoryMax=60G ...`). The first full run used 16 workers holding 4,000 clips each, peaked at 125 GB beside other jobs, and the machine's out-of-memory killer took other people's processes with it.
 - **Needs** the app's model setup (`scripts/setup_model.py`): `vendor/flare_runtime` and `models/FLARE-checkpoints`. Training itself needs neither, so it can run on a machine that has only the features.
@@ -117,10 +118,10 @@ systemctl --user stop lipreading-pilot-train    # saves a checkpoint; start agai
 The front end is most of the model's compute: on this GPU 1.7 ms per second of video, against 0.8 ms for all 18 FLARE layers and 0.2 ms for the Conformer. Its cost falls with the square of the frame size, so `training/train_frontend.py` teaches it to work from smaller frames:
 
 ```bash
-.venv-model/bin/python training/train_frontend.py --resolution 64 --hours 600 --features data/train/features \
+.venv-model/bin/python training/train_frontend.py --resolution 48 --hours 600 --features data/train/features \
   --clips "data/train/lips/avyt-talking-*.tar" "data/train/avyt/vox2/vox2-dev-*.tar" \
   --dev data/train/lips/avyt-talking-000000.tar data/train/avyt/vox2/vox2-dev-000000.tar \
-  --vocabulary data/train/vocabulary/unigram1000.model --output data/train/frontends/res64
+  --vocabulary data/train/vocabulary/unigram1000.model --output data/train/frontends/res48
 ```
 
 It starts from FLARE's front-end weights and learns, from video resized to the given size, to reproduce what `extract_features.py` saved at full resolution: the front end's own features and, through FLARE's frozen encoder, the encoder's output. `evaluate.py --frontend data/train/frontends/res64/frontend.pt` scores any trained checkpoint with it swapped in. 600 video-hours take about two and a half hours on a shared GPU; a rerun starts over.
@@ -140,11 +141,11 @@ On 600 clips the last one scores 29.9% against 28.9% for FLARE's own. It reprodu
 
 | Frame size | Held-out WER, 600 clips | Whole model | Of which front end |
 | --- | --- | --- | --- |
-| 64×64 (the phone model) | 30.6% (29–32%) | 155 ms | 73 ms |
-| 48×48 | 32.0% (30–34%) | 136 ms | 51 ms |
+| 64×64 | 30.6% (29–32%) | 155 ms | 73 ms |
+| 48×48 (the phone model) | 32.0% (30–34%) | 136 ms | 51 ms |
 | 40×40, before the front end's convolutions went 8-bit | 35.1% (33–37%) | 130 ms | 54 ms |
 
-So 48×48 buys 12% of the time for 1.4 points, and 40×40 costs too much. `data/train/exports/flare-18-res48` holds the 48×48 export for a phone that needs the time.
+So 48×48 buys 12% of the time for 1.4 points on this desktop, and more on a phone, where the front end is a larger share (0.64 s against 0.77 s on the phone tested); 40×40 costs too much. `data/train/exports/` holds both the 48×48 and the 64×64 export.
 
 **Fewer bits.** The export uses 8 bits. Plain rounding to fewer breaks the model: on that earlier checkpoint dev WER went from 28.7% at 8 bits to 30.9% at 6 bits (266 MB), 43% at 5 and 55% at 4.
 
@@ -174,8 +175,8 @@ Open `http://<machine's Tailscale name>:8470` from any device on the tailnet. Th
 .venv-model/bin/python -m pip install --no-deps --target data/train/onnx-tools \
   onnx==1.16.2 onnxruntime==1.19.2 protobuf==5.28.3 flatbuffers==25.12.19
 PYTHONPATH=data/train/onnx-tools .venv-model/bin/python training/export.py \
-  --checkpoint data/train/runs/flare-18/best.pt --frontend data/train/frontends/res64/frontend.pt \
-  --output data/train/exports/flare-18-res64 --vocabulary data/train/vocabulary/unigram1000.model \
+  --checkpoint data/train/runs/flare-18/best.pt --frontend data/train/frontends/res48/frontend.pt \
+  --output data/train/exports/flare-18-res48 --vocabulary data/train/vocabulary/unigram1000.model \
   --calibration data/train/lips/avyt-talking-000000.tar data/train/avyt/vox2/vox2-dev-000000.tar \
   --shards data/train/avyt/vox2/vox2-test-000000.tar
 ```
@@ -186,12 +187,12 @@ The export packages live in a folder of their own: the app runs from the model e
 - **`frontend.onnx`** (57 MB): the front end in floats, the reference the 8-bit front end is checked against.
 - **`memory.onnx`** (3 MB) and **`decoder.onnx`** (24 MB): the first turns a clip's states into what the decoder reads of them, once per clip; the second turns that memory and the tokens so far into the next token's scores. Inside the decoder that work would be redone at every token.
 - **`encoder.onnx`** (1.3 GB): the float reference the 8-bit encoder is checked against. Not for a phone.
-- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 29.9%, 29.9% and 30.6%.
+- **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 31.3%, 31.3% and 32.0%.
 - **`check.bin`:** a made-up clip, the states the 8-bit graphs give for it, and the decoder's scores for a fixed start of a sentence, so a browser can check that it computes the same from the first graph to the last.
 - **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so create each session with `graphOptimizationLevel: 'disabled'` and nothing else. Do not add the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers`: the browser build frees the file's bytes after loading, and the encoder then computes from freed memory. It raises nothing, takes the same time and gives wrong output (it matched the reference at 0.02 where the right loading matches at 0.998). This guide recommended those entries from 2026-11-28 morning until that evening, and the 0.7 GB of memory reported with them was wrong: the model needs about 1.1 GB, 1.3 GB while loading.
 - **Left to the app:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the search over candidate sentences is `LipReader.search`, to be written again in the page.
 
-Measured 2026-11-29 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly, the model in a worker), for the phone model loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video.
+Measured 2026-11-29 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly, the model in a worker), for the 64×64 export loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video. The phone model, reading 48×48 frames, takes about 100 ms on four threads.
 
 | CPU threads | Whole model | Front end | Encoder | Decoder |
 | --- | --- | --- | --- | --- |
@@ -216,7 +217,7 @@ mkdir -p data/train/ort-web && (cd data/train/ort-web &&
   curl -sSO https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task &&
   curl -sSO https://storage.googleapis.com/mediapipe-assets/portrait.jpg)
 systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PWD" \
-  python3 training/phone_test/server.py --model data/train/exports/flare-18-res64 --runtime data/train/ort-web
+  python3 training/phone_test/server.py --model data/train/exports/flare-18-res48 --runtime data/train/ort-web
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 

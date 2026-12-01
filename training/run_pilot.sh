@@ -3,8 +3,8 @@
 #   1. data/train/features: FLARE runs once over every clip and saves what training reads
 #      (its lip front-end output as the input, its encoder output as the target);
 #   2. data/train/runs/flare-18: a small text side learns to read FLARE's whole encoder;
-#   3. data/train/frontends/res64: the front end learns to work from 64x64 frames;
-#   4. data/train/exports/flare-18-res64: the files a browser runs, and their word error rate.
+#   3. data/train/frontends/res48: the front end learns to work from 48x48 frames, the size a phone keeps up with;
+#   4. data/train/exports/flare-18-res48: the files a browser runs, and their word error rate.
 # Waits for the download and conversion units and builds the vocabulary once. Rerunning skips
 # finished feature shards and finished steps, and resumes stage 1 from last.pt.
 # Start it as a user unit so it survives the terminal:
@@ -37,15 +37,15 @@ if ! grep -qs '"event": "finished"' "$data/runs/flare-18/train.jsonl"; then
   grep -qs '"event": "finished"' "$data/runs/flare-18/train.jsonl" || exit 1
   trap - TERM INT
 fi
-# The front end is most of the compute: teach it to work from 64x64 frames.
-if ! grep -qs '"event": "finished"' "$data/frontends/res64/train.jsonl"; then
-  "$python" training/train_frontend.py --resolution 64 --hours 600 --features "$data/features" \
+# The front end is most of the compute: teach it to work from 48x48 frames (64 for devices faster than a phone).
+if ! grep -qs '"event": "finished"' "$data/frontends/res48/train.jsonl"; then
+  "$python" training/train_frontend.py --resolution 48 --hours 600 --features "$data/features" \
     --clips "$data/lips/avyt-talking-*.tar" "$data/avyt/vox2/vox2-dev-*.tar" \
     --dev "$data/lips/avyt-talking-000000.tar" "$data/avyt/vox2/vox2-dev-000000.tar" \
-    --vocabulary "$data/vocabulary/unigram1000.model" --output "$data/frontends/res64"
+    --vocabulary "$data/vocabulary/unigram1000.model" --output "$data/frontends/res48"
 fi
 # The files a browser runs, scored on speakers nothing here trained on. Needs data/train/onnx-tools (docs/TRAINING.md).
 PYTHONPATH="$data/onnx-tools" exec "$python" training/export.py --checkpoint "$data/runs/flare-18/best.pt" \
-  --frontend "$data/frontends/res64/frontend.pt" --output "$data/exports/flare-18-res64" \
+  --frontend "$data/frontends/res48/frontend.pt" --output "$data/exports/flare-18-res48" \
   --calibration "$data/lips/avyt-talking-000000.tar" "$data/avyt/vox2/vox2-dev-000000.tar" \
   --vocabulary "$data/vocabulary/unigram1000.model" --shards "$data/avyt/vox2/vox2-test-000000.tar"
