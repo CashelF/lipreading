@@ -52,6 +52,62 @@ def test_alignment_recovers_a_turn_a_scale_and_a_shift(tmp_path):
     assert got == pytest.approx([a, b, 40, -25], abs=1e-3)
 
 
+# Following a face, with a stand-in for MediaPipe that gives one face, as the page's tracker does: of a whole
+# picture the larger face, of the square it is shown the face nearest that square's middle.
+FOLLOW = """
+  const shown = [];  // What MediaPipe was shown at each fix: 'picture', or the square [left, top, side, pixels].
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) { Object.assign(this, { width, height, square: null }); }
+    getContext() { const canvas = this; return { fillRect() {}, drawImage(source, left, top, side) { canvas.square = [left, top, side]; } }; }
+  };
+  // A face's landmarks: the corners of its box, with the eyes, nose and lips where an average face has them.
+  const landmarks = ([cx, cy], wide, left, top, size) => Array.from({ length: 478 }, (_, index) => {
+    const steady = STEADY.find(([number]) => number === index);
+    const [u, v] = steady ? [steady[1] / 256 - 0.5, steady[2] / 256 - 0.5] : LIPS.includes(index) ? [0, 0.2] : [[-0.5, -0.5], [0.5, 0.5]][index % 2];
+    return { x: (cx + u * wide - left) / size[0], y: (cy + v * wide - top) / size[1] };
+  });
+  const tracker = { detectForVideo(source) {
+    if (source === given.picture.name) {
+      shown.push('picture');
+      const largest = given.faces.reduce((best, face) => (face.wide > best.wide ? face : best));
+      return { faceLandmarks: [landmarks(largest.middle, largest.wide, 0, 0, [given.picture.width, given.picture.height])] };
+    }
+    const [left, top, side] = source.square;
+    shown.push([left, top, side, source.width]);
+    const inside = given.faces.filter(({ middle }) => middle[0] > left && middle[0] < left + side && middle[1] > top && middle[1] < top + side);
+    const far = ({ middle }) => Math.hypot(middle[0] - left - side / 2, middle[1] - top - side / 2);
+    return { faceLandmarks: inside.sort((a, b) => far(a) - far(b)).slice(0, 1).map((face) => landmarks(face.middle, face.wide, left, top, [side, side])) };
+  } };
+  const mouth = new Mouth(tracker, 48), picked = given.faces[given.pick];
+  if (picked) mouth.follow(picked.middle, true, picked.wide);
+  const found = [0, 40, 80].map((time) => mouth.fix(given.picture.name, given.picture.width, given.picture.height, time));
+  return { found, box: mouth.box, shown };
+"""
+
+
+def test_a_picked_face_is_followed_beside_a_larger_one(tmp_path):
+    # Two faces that each fill much of a 980x360 picture: the picked one is the smaller.
+    faces = [{'middle': [220, 170], 'wide': 110}, {'middle': [720, 170], 'wide': 130}]
+    got = in_page(FOLLOW, {'picture': {'name': 'picture', 'width': 980, 'height': 360}, 'faces': faces, 'pick': 0}, tmp_path)
+    assert got['found'] == [True, True, True]
+    assert got['box'] == pytest.approx([165, 115, 275, 225], abs=1)
+    # Looked for in the square three faces wide around it, at the picture's own scale.
+    assert got['shown'] == [[55, 5, 330, 330]] * 3
+
+
+@pytest.mark.parametrize('wide, pixels', [(60, 256), (150, 450), (400, 768)])
+def test_a_picked_face_is_shown_at_the_pictures_scale_within_limits(wide, pixels, tmp_path):
+    got = in_page(FOLLOW, {'picture': {'name': 'picture', 'width': 1280, 'height': 720}, 'faces': [{'middle': [640, 360], 'wide': wide}], 'pick': 0}, tmp_path)
+    assert got['found'] == [True, True, True]
+    assert [square[2:] for square in got['shown']] == [[3 * wide, pixels]] * 3
+
+
+def test_a_cameras_face_that_fills_the_picture_is_looked_for_in_all_of_it(tmp_path):
+    got = in_page(FOLLOW, {'picture': {'name': 'picture', 'width': 640, 'height': 480}, 'faces': [{'middle': [320, 240], 'wide': 250}], 'pick': None}, tmp_path)
+    assert got['found'] == [True, True, True]
+    assert got['shown'] == ['picture'] * 3
+
+
 # The reader on a made-up model whose CTC head says, for each frame, the piece written into the frame itself
 # (0 is blank), whatever surrounds it. So what the reader should say is known, however the frames arrive.
 PIECES = ['<blank>', '<unk>', '\u2581go', 'ing', '\u2581to', '\u2581the', '\u2581shop', 's']

@@ -127,13 +127,20 @@ class Mouth {
   // Looks for the followed face in `source` (width x height) at `time` in ms, which must keep rising. Whether it
   // found it; when not, the cut stays where the last fix put it.
   fix(source, width, height, time) {
-    // A face that fills most of the picture is looked for in all of it; a smaller one in the square around it.
-    const zoom = this.zoom && this.zoom.side < 0.8 * Math.min(width, height) ? this.zoom : null;
+    // A camera's face that fills most of the picture is looked for in all of it; a smaller one in the square around
+    // it. A face a person picked is always looked for in its square: of the whole picture MediaPipe gives one face,
+    // and beside another large face that may be the other one.
+    const zoom = this.zoom && (this.chosen || this.zoom.side < 0.8 * Math.min(width, height)) ? this.zoom : null;
     let found;
     if (zoom) {
+      // The square at the picture's own scale, so the face's points come out as exact as from the whole picture:
+      // enlarged to 256 pixels when smaller, and shrunk to 768 when larger, which still shows MediaPipe a face
+      // larger than it works on.
+      const side = Math.min(768, Math.max(256, zoom.side));
+      if (this.zoomed.width !== side) [this.zoomed.width, this.zoomed.height] = [side, side];
       const context = this.zoomed.getContext('2d');
-      context.fillRect(0, 0, 256, 256);
-      context.drawImage(source, zoom.left, zoom.top, zoom.side, zoom.side, 0, 0, 256, 256);
+      context.fillRect(0, 0, side, side);
+      context.drawImage(source, zoom.left, zoom.top, zoom.side, zoom.side, 0, 0, side, side);
       found = this.tracker.detectForVideo(this.zoomed, time).faceLandmarks.map((one) => faceIn(one, zoom.left, zoom.top, [zoom.side, zoom.side]));
     } else {
       found = this.tracker.detectForVideo(source, time).faceLandmarks.map((one) => faceIn(one, 0, 0, [width, height]));
