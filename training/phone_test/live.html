@@ -34,19 +34,24 @@ video { display: block; width: 100%; border-radius: 8px; background: #000; min-h
 #draft { min-height: 1.35em; color: var(--ink); }
 #loose { color: var(--ink2); }
 #numbers { font-variant-numeric: tabular-nums; }
+#online { display: flex; gap: 8px; }
+#online[hidden] { display: none; }
+#online input { flex: 1 1 0; min-width: 0; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+#online button { margin: 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>Lipreader live test</h1>
-  <p>Reads lips with the phone-sized model, all in this browser: the picture, the mouth frames and the words stay on this device, and no sound is used. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video file, click the face to read.</p>
-  <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video file</button></div>
+  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, click the face to read. A file this browser cannot play, and any link, goes through this site's server, which makes a copy the browser can play and keeps it for a day.</p>
+  <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
   <div class="views">
     <figure><div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div><figcaption id="about">Camera</figcaption></figure>
     <figure><canvas id="mouth" width="48" height="48"></canvas><figcaption>What the model reads</figcaption></figure>
   </div>
-  <input type="file" id="file" accept="video/*" hidden>
+  <input type="file" id="file" accept="video/*,.mkv,.avi,.mov,.wmv,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.vob,.3gp,.m4v,.mxf,.ogv,.webm" hidden>
   <button id="go">Turn on the camera and load the model</button>
+  <form id="online" hidden><input id="link" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="Or paste a link to a video" required><button>Open link</button></form>
   <p id="status"></p>
   <div id="said"></div>
   <p id="draft"><span id="firm"></span><span id="loose"></span></p>
@@ -80,6 +85,7 @@ let held = false;       // The video waits for the eyes or the model to catch up
 let asked = null;       // Takes the eyes' answer to "which faces are in this picture?".
 let faces = [];         // Video: the faces to pick from.
 let tally = null, stoppedAt = 0;
+let afterStop = '';     // Video: what to say once a stopped reading has finished.
 
 function failed(text) {
   reading = false;
@@ -108,7 +114,9 @@ function shownPicture(now, meta) {
     const time = mode === 'video' ? meta.mediaTime * 1000 : now;
     if (!slots) [origin, tally.first] = [time, meta.presentedFrames];
     tally.last = meta.presentedFrames;
-    due = Math.floor((time - origin) / 40) + 1 - slots;
+    // The place nearest this picture's time. Cutting the time off instead put one frame in fifty of a 25-a-second
+    // video a place early, where the frame before already was: a video's times are not whole in milliseconds.
+    due = Math.round((time - origin) / 40) + 1 - slots;
     if (due > 25) {  // Over a second without a picture: the reading gets one second of that, not all of it.
       origin += (due - 25) * 40;
       due = 25;
@@ -247,8 +255,9 @@ function start() {
   picture.play();
 }
 
-function stop() {
-  [reading, ending, stoppedAt] = [false, true, performance.now()];
+// then: for a video, what to say once the last words are in.
+function stop(then = 'Stopped. Press Find faces to read on from here.') {
+  [reading, ending, stoppedAt, afterStop] = [false, true, performance.now(), then];
   button.disabled = true;
   status('Finishing…');
   if (mode === 'video') picture.pause();
@@ -265,13 +274,11 @@ function ready() {
   }
   picture.controls = true;
   button.textContent = 'Find faces';
-  if (picture.ended) status('The video is over. Choose another with Video file, or move it back and press Find faces.');
+  status(picture.ended ? 'The video is over. Choose another with Video, or move it back and press Find faces.' : afterStop);
 }
 
 function lostFace() {
-  const at = clock(picture.currentTime);
-  stop();
-  status(`Lost the face at ${at}. Press Find faces to pick it again.`);
+  stop(`Lost the face at ${clock(picture.currentTime)}. Press Find faces to pick it again.`);
 }
 
 // A phone that dims its screen stops the camera, so ask it to stay awake.
@@ -345,19 +352,67 @@ async function findFaces() {
   status(faces.length ? 'Click the face to read.' : 'No face in this picture. Move the video to where the person shows, then press Find faces.');
 }
 
-async function openVideo(file) {
-  button.disabled = true;
+// Whether this browser shows the video at `address`. Some kinds it cannot read, and of some it plays only the sound.
+function plays(address) {
+  picture.src = address;
+  return new Promise((resolve) => {
+    picture.onloadeddata = () => resolve(picture.videoWidth > 0);
+    picture.onerror = () => resolve(false);
+  });
+}
+
+// The server's copy of a video, in the one form every browser plays: of a file this browser cannot play, or of
+// the video at a link, which a page may not read from another site. `from` is the file, or { link }. Says how far
+// the work is; the answer is the copy's address here.
+function copied(from) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest(), file = from instanceof Blob;
+    let read = 0;
+    request.open('POST', 'video');
+    request.setRequestHeader('Content-Type', file ? 'application/octet-stream' : 'application/json');
+    request.upload.onprogress = (event) => { if (file) status(`Sending the video to the server… ${Math.round(100 * event.loaded / event.total)}%`); };
+    request.onprogress = () => {
+      const rows = request.responseText.slice(read).split('\n');
+      read = request.responseText.length - rows.pop().length;  // The last piece is a row still arriving.
+      for (const row of rows.map((line) => JSON.parse(line))) {
+        if (row.say) status(row.say);
+        if (row.video) resolve(row.video);
+        // The reason is one of a few fixed phrases; the detail may name the link, so only the person sees it.
+        if (row.failed) reject(Object.assign(new Error(row.failed), { detail: row.detail }));
+      }
+    };
+    request.onload = () => reject(new Error('the server stopped before the video was ready'));
+    request.onerror = () => reject(new Error('the server could not be reached'));
+    request.send(file ? from : JSON.stringify(from));
+  });
+}
+
+// from: a file, or { link }.
+async function openVideo(from) {
+  const file = from instanceof Blob, began = performance.now();
+  button.disabled = $('useCamera').disabled = $('useVideo').disabled = true;
+  $('online').hidden = true;
+  $('said').replaceChildren();
+  $('firm').textContent = $('loose').textContent = '';
+  tally = null;
+  picture.muted = true;  // No sound is played or used.
   try {
-    $('said').replaceChildren();
-    $('firm').textContent = $('loose').textContent = '';
-    tally = null;
-    picture.src = URL.createObjectURL(file);
-    picture.muted = true;  // No sound is played or used.
-    await new Promise((resolve, reject) => {
-      picture.onloadeddata = resolve;
-      picture.onerror = () => reject(new Error('this browser cannot play that file'));
-    });
-    $('about').textContent = file.name.length > 40 ? `${file.name.slice(0, 37)}…` : file.name;
+    status('Opening the video…');
+    const local = file ? URL.createObjectURL(from) : '';
+    if (!file || !await plays(local)) {
+      // What the browser said of a file it would not play: a fixed phrase of its own.
+      const cause = !file ? 'link' : picture.error ? String(picture.error.message || picture.error.code).slice(0, 120) : 'no picture';
+      URL.revokeObjectURL(local);
+      if (!await plays(await copied(from))) throw new Error('this browser cannot play the copy');
+      report({ copied: file ? 'file' : 'link', cause, megabytes: file ? Math.round(from.size / 1e6) : null, copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
+    }
+  } catch (error) {
+    use('video');
+    status(`That video could not be opened: ${error.message}${error.detail ? ` (${error.detail})` : ''}.`);
+    return report({ error: `video: ${error.message}`.slice(0, 300) });
+  }
+  try {
+    $('about').textContent = !file ? 'Video from a link' : from.name.length > 40 ? `${from.name.slice(0, 37)}…` : from.name;
     status('Starting face tracking…');
     await openEyes();
     await openModel();
@@ -365,6 +420,7 @@ async function openVideo(file) {
     button.onclick = () => (reading ? stop() : findFaces().catch((error) => failed(problem(error))));
     picture.controls = true;
     await findFaces();
+    $('useCamera').disabled = $('useVideo').disabled = false;
   } catch (error) {
     failed(problem(error));
   }
@@ -383,6 +439,11 @@ marks.onclick = (event) => {
 };
 picture.onended = () => { if (reading) stop(); };
 $('file').onchange = () => { if ($('file').files[0]) openVideo($('file').files[0]); };
+$('online').onsubmit = (event) => {
+  event.preventDefault();
+  const link = $('link').value.trim();
+  openVideo({ link: /^https?:\/\//i.test(link) ? link : `https://${link}` });
+};
 
 function use(next) {
   mode = next;
@@ -390,17 +451,22 @@ function use(next) {
   $('useVideo').className = next === 'video' ? 'on' : '';
   if (picture.srcObject) picture.srcObject.getTracks().forEach((track) => track.stop());
   picture.srcObject = null;
+  if (picture.src.startsWith('blob:')) URL.revokeObjectURL(picture.src);
   picture.removeAttribute('src');
+  picture.load();
+  $('file').value = '';  // So choosing the same file again counts as a choice.
+  $('online').hidden = next === 'camera';
   picture.controls = false;
   [faces, tally] = [[], null];
   mark([]);
+  $('mouth').getContext('2d').clearRect(0, 0, $('mouth').width, $('mouth').height);
   $('said').replaceChildren();
   $('firm').textContent = $('loose').textContent = $('numbers').textContent = '';
   $('stage').className = next === 'camera' ? 'stage mirror' : 'stage';
   $('mouth').className = next === 'camera' ? 'mirror' : '';
   $('about').textContent = next === 'camera' ? 'Camera' : 'Video';
-  button.disabled = false;
-  button.textContent = next === 'camera' ? (model ? 'Turn on the camera' : 'Turn on the camera and load the model') : 'Choose a video';
+  button.disabled = $('useCamera').disabled = $('useVideo').disabled = false;
+  button.textContent = next === 'camera' ? (model ? 'Turn on the camera' : 'Turn on the camera and load the model') : 'Choose a video file';
   button.onclick = next === 'camera' ? turnOnCamera : () => $('file').click();
   status('');
 }

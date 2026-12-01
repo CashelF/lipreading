@@ -107,9 +107,11 @@ class Reader {
     };
     const ran = this.frames.length ? await this.see() : 0;
     const looked = performance.now();
-    // Everything not settled is read; what the device can afford beyond that goes to settled frames before it, as context.
+    // Everything not settled is read; what the device can afford beyond that goes to settled frames before it, as
+    // context. The last read takes all its context whatever arrived since the one before: its words are final, and
+    // the model can read a stretch as blank that it read well with more before it (docs/TRAINING.md).
     const need = Math.max(this.floor, this.settled - MARGIN);
-    const context = Math.min(CONTEXT, Math.max(0, this.afford(fresh) - (arrived - need)));
+    const context = end ? CONTEXT : Math.min(CONTEXT, Math.max(0, this.afford(fresh) - (arrived - need)));
     const begin = Math.max(this.floor, arrived - LONGEST, need - context, this.first);
     let found = arrived - begin >= 12 ? (await this.find(begin, arrived)).filter(([, frame]) => frame >= this.settled) : [];
     const now = performance.now();

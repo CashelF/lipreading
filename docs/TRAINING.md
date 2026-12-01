@@ -219,9 +219,12 @@ mkdir -p data/train/ort-web && (cd data/train/ort-web &&
   curl -sSO https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task &&
   curl -sSO https://storage.googleapis.com/mediapipe-assets/portrait.jpg)
 systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PWD" \
+  --property=MemoryMax=6G --property=MemorySwapMax=0 --property=CPUQuota=800% --setenv=PATH="$PATH" \
   python3 training/phone_test/server.py --model data/train/exports/flare-18-res48 --runtime data/train/ort-web
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
+
+The live page's videos need `ffmpeg`, `ffprobe` and `yt-dlp` on that `PATH`, and `node` for yt-dlp's YouTube support. Without root: `uv tool install "yt-dlp[default,curl-cffi]"`, and a static ffmpeg into `~/.local/bin` (here n8.1 from the FFmpeg-Builds releases on GitHub, `linux64-gpl`).
 
 The server has two pages: the speed test here and the [live page](#live-page) at `/live`. For the speed test, open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. It runs the model in a worker on four CPU threads, as an app would, and takes two turns, reloading itself in between:
 
@@ -282,14 +285,14 @@ Without `--password-store=basic` Chrome waits three minutes on this machine befo
 
 ## Live page
 
-`https://<machine's Tailscale name>:8453/live`, from the phone test's server. It reads lips with the exported model from the device's camera or from one face in a video file. The picture, the mouth frames and the words stay in the browser, and no sound is used: a video plays muted. The page posts numbers only: read times, picture and fix rates, the browser's name.
+`https://<machine's Tailscale name>:8453/live`, from the phone test's server. It reads lips with the exported model from the device's camera or from one face in a video: a file of any kind, or a link. The reading is done in the browser, and no sound is used: a video plays muted. The camera's picture, the mouth frames and the words never leave the device; a video file the browser cannot play, and any link, goes through the server ([below](#videos-of-any-kind-and-links)). The page posts numbers only: read times, picture and fix rates, the browser's name, and for a video the server copied, the browser's own reason and how long the copy took.
 
 - **Camera:** one button turns on the camera and loads the model (the same download and output checks as the speed test). Press Start and speak. Words appear in grey and turn black as they settle; a pause ends the paragraph. Stop ends the reading.
-- **Video file:** choose a file. The page marks every face in the picture showing; click one, and the video plays while that person's words are written under it with the time they were said. If that face leaves the picture the video stops and asks for it again. The video waits whenever reading falls behind, so no frame is skipped on a slow device.
+- **Video:** choose a file or paste a link. The page marks every face in the picture showing; click one, and the video plays while that person's words are written under it with the time they were said. If that face leaves the picture, as at every cut to another shot, the video stops and asks for it again; the words so far stay. A video that opens on a title has no face to mark: move it to where the person shows and press Find faces. The video waits whenever reading falls behind, so no frame is skipped on a slow device.
 
 Three threads share the work:
 
-- **The page (`live.html`)** takes each picture the camera or the video shows and puts it on the model's grid of 25 frames a second: a picture fills every place that has come due since the one before, by the wall clock for a camera and by the video's own clock for a file.
+- **The page (`live.html`)** takes each picture the camera or the video shows and puts it on the model's grid of 25 frames a second: a picture fills every place up to the one nearest its time that the picture before did not, by the wall clock for a camera and by the video's own clock for a file. Until 2026-12-01 a picture's time was cut off to a place, not rounded; a video's times are not whole in milliseconds (frame 201 of a 25-a-second video is at 8039.999… ms), so one frame in fifty of such a video landed a place early, was dropped, and the next one filled two places.
 - **The eyes (`eyes.js`, `mouth.js`), a worker,** find the face and cut the mouth out as `backend/preprocessing.py` does, with MediaPipe's face landmarks in place of FAN: on every third picture the eye corners and the point under the nose, averaged over the last four fixes, set the turn, scale and shift onto the average face; every picture is drawn through that onto the 88×88 square around the mouth, made grey, shrunk to the model's frame size the way `training.model.shrink` does, and normalized. The app averages landmarks over the next 12 frames; a live page cannot see ahead, so it averages the last 12. A face much smaller than the picture is looked for in a square three faces wide around where it was, because MediaPipe misses faces that fill little of what it is shown; for the same reason the faces to pick from are searched for in the whole picture and then in squares of it.
 - **The model (`live.js`, `reading.js`), a worker,** reads the frames as they arrive.
 
@@ -299,6 +302,8 @@ Three threads share the work:
 - **A pause** of 30 frames after the last piece ends the paragraph.
 - **Settling:** a word stays unsettled, and is read again with all that follows, for as long as the device can afford; then everything up to the start of a word is settled and not read again, except as context. The unsettled span is 15 frames divided by the device's speed (seconds of work per second of video): 6 seconds on a desktop, about one on a phone.
 - **Pace:** a read starts only when the video that arrived since the last one pays for it at 90% of real time, so a device never falls further behind; whatever it can afford beyond the unsettled frames goes to up to 3 seconds of settled frames before them, as context.
+- **The last read,** at Stop or the video's end, takes all 3 seconds of context whatever arrived since the read before, because its words are final. Until 2026-12-01 it took only what the new frames paid for: when the end came just after a read, none, and it read the last 6 seconds again with nothing before them. On a 24-second test clip that lost the last 15 to 17 words in 4 of the 7 runs whose reads were logged (51 to 56 words where the others had 69 to 74); see the next point.
+- **The model can read a stretch as blank that it reads well with more video before it.** On that clip, the last 6 seconds give 30 word pieces when the read begins 2 seconds or more before them, and 0 to 10 when it begins within a second and a half; the float files do the same (30 against 0), so it is the model and not the 8-bit conversion. Shifting the frames' brightness or contrast changes nothing, and frames of the same clip that differ by a re-encoding (0.06 of a grey level's spread) do not show it at all. So it is rare and depends on the exact frames. What is left of it: one of eight later runs of that clip had a paragraph break in mid-speech and about six words fewer. At a phone's pace the simulation below read the clip as well as at a desktop's (66 to 71 words against 70 to 73).
 
 **Why not the decoder.** `LipReader.search` writes a sentence for any video. On 120 held-out clips (not among the 600 above; the decoder gets 36.7% of their words wrong, the CTC head 38.4%):
 
@@ -328,7 +333,27 @@ Measured 2026-11-30 with `reading.js` itself in ONNX Runtime Web under Node, on 
 - **Reading as it arrives costs about 3 points** against the head's own 38.4% on whole clips, and 4 to 6 against the decoder's 36.7%, which only holds when nothing but the speech is in the video. An earlier rule that settled every word a second after it was said cost 5 to 15.
 - **The phone stays busy** even when nobody speaks: it has nothing cheap to tell quiet from speech with, so it reads everything once. The app's speaking detector (Light-ASD) is the piece that would let a phone read only speech; it is not in the page.
 
-Checked the same day in headless Chrome 154 on this machine, four threads:
+### Videos of any kind, and links
+
+A browser plays few kinds of video (in Chrome on Windows or Linux: H.264, VP8, VP9 and AV1, and H.265 only where the graphics hardware decodes it), and a page may not read the pictures of a video on another site. So:
+
+- **A file the browser plays** is read straight from the device and goes nowhere.
+- **A file it cannot play** is sent to the server (`POST /video`), which makes a copy with ffmpeg and serves it back: H.264 in MP4, without the sound, at the model's 25 frames a second, at most 1280 pixels on the longer side (the size the page hands face tracking anyway). "Cannot play" is an error from the video element, or a video that loads without a picture: of an H.265 file Chrome plays the sound alone.
+- **A link** always goes to the server, which downloads the video with yt-dlp (pictures only, up to 720p) and copies it the same way. That covers a video file's address and the pages of the sites yt-dlp knows, YouTube among them. Sites that want a sign-in (Vimeo did, 2026-12-01) are refused with yt-dlp's own reason; a broadcast still running is refused.
+- **Copies** are kept in the server's temporary folder for a day and served under an unguessable name; the file that was sent and the download are deleted as soon as the copy is made. Neither file names nor links are written to any log, and the page reports only a fixed phrase when a copy fails.
+
+The copy is made to look as the original would in a player: a rotated phone video is turned upright, a camcorder's interlaced frames are joined, pixels that are not square are made square, and high-dynamic-range video (HLG or PQ, what newer phones record) is brought to ordinary brightness first. Without that last step its greys come out flat; with it, an ordinary clip converted to HLG and to PQ and copied back matches the clip itself (42.6 and 42.9 dB in colour, where a plain H.265 re-encoding of it gets 44.2 dB).
+
+Cashel's first try of the video mode, 2026-12-01 in Chrome 158 on Windows: an MP4 was refused twice with "this browser cannot play that file". The page did not record the browser's reason then; it does now (`cause` in the result file).
+
+Checked 2026-12-01 with a 24-second part of a public-domain talking-head video (a 1985 presidential radio address from Wikimedia Commons), re-encoded into each kind:
+
+- **The server alone, 20 kinds of file:** H.264, H.265, H.265 in HLG and in PQ, MPEG-4 in AVI, WMV, VP9 in MKV, ProRes, interlaced MPEG-2 in a transport stream, H.264 in 4:4:4 and in 10 bits, FLV, a rotated phone video, AV1, motion JPEG with an odd size and wide pixels, 60 frames a second, and 2560 pixels wide all give a copy of 600 or 601 frames with the same greys as the plain file's; a sound file, a cut-off MP4 and a text file are refused. A copy takes 1 to 2 s, 5 s for the 2560-wide one.
+- **The page in headless Chrome 154:** H.264, VP9 in MKV, AV1 and the rotated file are read straight from the file; H.265 (sound only in this Chrome) and AVI (`DEMUXER_ERROR_COULD_NOT_OPEN`) go through the server. Every frame fills one place (600 pictures, 600 places), and each kind gives 70 to 74 words.
+- **Links:** a 5-minute WebM on Wikimedia Commons is fetched and copied in 4 s; it opens on a title, so the page says there is no face; moved to 1:00 and Find faces pressed, the face is marked and its words come with times from 1:00. A YouTube link (given without `https://`) is fetched in 2 s. A page with no video and a Vimeo link are refused with the reason shown, and the page is ready for another video.
+- **Not checked:** a phone, and a real phone recording in HLG (the test files were converted to it).
+
+Checked 2026-11-30 in headless Chrome 154 on this machine, four threads:
 
 - **Camera,** fed a local recording of a quiet face, then one of speech, then quiet again: no words during the quiet, grey words once the speech starts, the paragraph closed at the pause, nothing after it, and Stop answered in 0.25 s. Face tracking takes 38 ms a fix in the worker and the cut 0.3 ms; no picture was lost.
 - **Video,** a file with a still portrait and that speech recording side by side: both faces are marked; the speaking one gives its words at 0:02, where the speech starts, and the portrait gives none. The portrait's face is small in the picture, and MediaPipe did not find it before the squares.
