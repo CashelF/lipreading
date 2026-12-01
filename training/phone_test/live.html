@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lipreader live test</title>
 <style>
-:root { --bg: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --line: #e4e3df; }
+:root { --bg: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --line: #e4e3df; --mark: #0ca30c; }
 @media (prefers-color-scheme: dark) { :root { --bg: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --line: #383835; } }
 body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, sans-serif; }
 main { max-width: 640px; margin: 0 auto; }
@@ -13,52 +13,69 @@ h1 { font-size: 20px; margin: 0 0 4px; }
 p { color: var(--ink2); margin: 6px 0; font-size: 14px; }
 button { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--ink); color: var(--bg); margin: 12px 0; }
 button:disabled { opacity: .5; }
+.modes { display: flex; gap: 8px; margin-top: 12px; }
+.modes button { margin: 0; padding: 6px 14px; background: none; color: var(--ink); }
+.modes button.on { background: var(--ink); color: var(--bg); }
 .views { display: flex; gap: 12px; align-items: flex-end; margin: 12px 0 0; }
 figure { margin: 0; min-width: 0; }
 figcaption { color: var(--ink2); font-size: 12px; }
-/* Shown as a mirror; the model reads the picture unmirrored. */
-video, canvas { display: block; border-radius: 8px; background: #000; transform: scaleX(-1); }
-video { width: 100%; max-width: 320px; }
-canvas { width: 132px; height: 132px; image-rendering: pixelated; filter: grayscale(1); }  /* The model reads grey. */
+.stage { position: relative; max-width: 420px; }
+video { display: block; width: 100%; border-radius: 8px; background: #000; min-height: 120px; }
+#marks { position: absolute; inset: 0; width: 100%; height: 100%; }
+#mouth { display: block; width: 132px; height: 132px; border-radius: 8px; background: #000; image-rendering: pixelated; }
+.mirror { transform: scaleX(-1); }  /* The camera is shown as a mirror; the model reads the picture unmirrored. */
 #status { font-weight: 600; color: var(--ink); }
-#draft, #said p { font-size: 20px; line-height: 1.35; margin: 8px 0; }
-#draft { min-height: 1.35em; }
+#said p, #draft { font-size: 20px; line-height: 1.35; margin: 8px 0; }
 #said p { color: var(--ink); }
+#said time { color: var(--ink2); font-size: 14px; margin-right: 8px; font-variant-numeric: tabular-nums; }
+#draft { min-height: 1.35em; color: var(--ink); }
+#loose { color: var(--ink2); }
 #numbers { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
 <main>
   <h1>Lipreader live test</h1>
-  <p>Reads lips with the phone-sized model, all in this browser: the picture, the mouth frames and the words stay on this device, and no sound is recorded. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. Press Start, say a sentence facing the camera, then press Stop. While it is on it reads whatever the camera sees: nothing checks yet that anyone is speaking, so a still mouth gets words too.</p>
+  <p>Reads lips with the phone-sized model, all in this browser: the picture, the mouth frames and the words stay on this device, and no sound is used. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video file, click the face to read.</p>
+  <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video file</button></div>
   <div class="views">
-    <figure><video id="camera" playsinline muted></video><figcaption>Camera</figcaption></figure>
-    <figure><canvas id="mouth" width="88" height="88"></canvas><figcaption>What the model reads</figcaption></figure>
+    <figure><div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div><figcaption id="about">Camera</figcaption></figure>
+    <figure><canvas id="mouth" width="48" height="48"></canvas><figcaption>What the model reads</figcaption></figure>
   </div>
+  <input type="file" id="file" accept="video/*" hidden>
   <button id="go">Turn on the camera and load the model</button>
   <p id="status"></p>
-  <p id="draft"></p>
   <div id="said"></div>
+  <p id="draft"><span id="firm"></span><span id="loose"></span></p>
   <p id="numbers"></p>
 </main>
-<script src="mouth.js"></script>
 <script>
+const $ = (id) => document.getElementById(id);
+const [picture, marks, button, draft] = ['picture', 'marks', 'go', 'draft'].map($);
 // Only numbers and the browser's name are sent back, never pictures or words.
-const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page: 'live', agent: navigator.userAgent, ...body }) }).catch(() => null);
-const status = (text) => { document.getElementById('status').textContent = text; };
+const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page: 'live', agent: navigator.userAgent, mode, ...body }) }).catch(() => null);
+const status = (text) => { $('status').textContent = text; };
 const median = (values) => (values.length ? values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)] : 0);
-const [camera, button, draft] = ['camera', 'go', 'draft'].map((id) => document.getElementById(id));
+const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+const problem = (error) => String(error && error.message ? error.message : error).slice(0, 300);
 // Four threads suit a phone with four fast cores; ?threads=N tries another count.
 const query = new URLSearchParams(location.search);
 const threads = self.crossOriginIsolated ? Math.min(Number(query.get('threads')) || 4, navigator.hardwareConcurrency || 1) : 1;
+const made = fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json());
 
-let model = null, mouth = null, loaded = null, faceOn = null;
+let mode = 'camera';    // Or 'video': a file, and the face a person clicked in it.
+let model = null, loaded = null;  // The worker the model runs in (live.js) and what its loading reported.
+let eyes = null, faceOn = null;   // The worker that finds the face and cuts the mouth out (eyes.js).
 let reading = false;    // Between Start and Stop.
 let waiting = false;    // The model is at work on what was last sent.
-let ending = false;     // Stop was pressed and the model has not been told yet.
-let pending = [];       // Mouth frames not sent yet.
-let origin = 0, slots = 0;        // The utterance's 25 frames a second: when it began and how many it has.
-let shown = 0, nextFix = 0;       // Camera frames since the camera came on; the one that gets the next fix.
+let ending = false;     // Reading stopped and the model has not been told yet.
+let pending = [];       // Mouth frames not sent to the model yet.
+let origin = 0, slots = 0;        // The model's 25 frames a second: when the reading began (ms) and how many it has.
+let shown = 0, sent = 0, unseen = 0;  // Pictures shown; pictures sent to the eyes; those not answered yet.
+let inOrder = Promise.resolve();  // Pictures reach the eyes in the order they were shown.
+let held = false;       // The video waits for the eyes or the model to catch up.
+let asked = null;       // Takes the eyes' answer to "which faces are in this picture?".
+let faces = [];         // Video: the faces to pick from.
 let tally = null, stoppedAt = 0;
 
 function failed(text) {
@@ -68,46 +85,111 @@ function failed(text) {
   report({ error: String(text).slice(0, 300) });
 }
 addEventListener('error', (event) => report({ error: String(event.message).slice(0, 300) }));
-addEventListener('unhandledrejection', (event) => report({ error: String(event.reason).slice(0, 300) }));
+addEventListener('unhandledrejection', (event) => report({ error: problem(event.reason) }));
 
-// Every camera frame: find the mouth (a fix on every third frame is enough, a head moves slowly), cut it out, and
-// while reading put it on the model's grid of 25 frames a second, whatever the camera's own rate: a frame fills
-// every place on the grid that has come due since the one before.
-function frame(now) {
-  camera.requestVideoFrameCallback(frame);
-  shown += 1;
-  if (shown >= nextFix || !mouth.placed) {
-    const start = performance.now();
-    const found = mouth.fix(camera, camera.videoWidth, camera.videoHeight, start);
-    nextFix = shown + 3;
-    if (reading) {
-      tally.fixes.push(performance.now() - start);
-      tally.missing += found ? 0 : 1;
-    }
-    document.getElementById('mouth').style.opacity = found ? 1 : 0.4;
-  }
-  if (!mouth.placed) return;
-  const picture = mouth.cut(camera);
-  if (!reading) return;
-  tally.camera += 1;
-  if (!slots) origin = now;
-  let due = Math.floor((now - origin) / 40) + 1 - slots;
-  if (due > 25) {  // The page stood still for over a second: the utterance gets one second of that, not all of it.
-    origin += (due - 25) * 40;
-    due = 25;
-  }
-  for (let i = 0; i < due; i += 1) pending.push(picture);
-  slots += due;
-  pump();
+// A picture for the eyes: the frame now showing, no larger than the app's own camera pictures.
+function snapshot() {
+  const scale = Math.min(1, 1280 / Math.max(picture.videoWidth, picture.videoHeight));
+  return createImageBitmap(picture, scale < 1 ? { resizeWidth: Math.round(picture.videoWidth * scale), resizeHeight: Math.round(picture.videoHeight * scale), resizeQuality: 'medium' } : {});
 }
 
-// Send the model what has arrived, unless it is still at work: then the frames wait and go together.
+// Every picture the camera or the video shows. While reading, a picture fills every place on the model's grid of
+// 25 frames a second that has come due since the one before, whatever the source's own rate; the video's places
+// go by its own clock, so it may play slower or wait without the model noticing.
+function shownPicture(now, meta) {
+  picture.requestVideoFrameCallback(shownPicture);
+  if (!eyes || asked || !picture.videoWidth) return;
+  shown += 1;
+  let due = 0;
+  if (reading) {
+    const time = mode === 'video' ? meta.mediaTime * 1000 : now;
+    if (!slots) [origin, tally.first] = [time, meta.presentedFrames];
+    tally.last = meta.presentedFrames;
+    due = Math.floor((time - origin) / 40) + 1 - slots;
+    if (due > 25) {  // Over a second without a picture: the reading gets one second of that, not all of it.
+      origin += (due - 25) * 40;
+      due = 25;
+    }
+    if (due < 1) return;  // The source is faster than 25 a second: this picture fills no place.
+  } else if (mode === 'video' || shown % 3) return;  // Camera, not reading: every third picture keeps the face found.
+  if (unseen >= 6) {
+    // The eyes are behind. A video waits for them; a camera cannot, so this picture is lost and the next fills its places.
+    if (mode === 'camera') {
+      if (reading) tally.lost += 1;
+      return;
+    }
+    held = true;
+    picture.pause();
+  }
+  slots += due;
+  unseen += 1;
+  sent += 1;
+  if (reading) tally.pictures += 1;
+  const taken = snapshot(), id = sent;
+  inOrder = inOrder.then(() => taken).then((bitmap) => eyes.postMessage({ picture: bitmap, id, slots: due, waiting: unseen }, [bitmap])).catch((error) => failed(problem(error)));
+}
+picture.requestVideoFrameCallback(shownPicture);
+
+// The eyes' answer for one picture: the model's frame, or none while no face is found.
+function seen({ data }) {
+  if (data.failed) return failed(data.failed);
+  if (data.faces) return asked && asked(data.faces);
+  unseen -= 1;
+  if (data.fixMs !== null) {
+    mark(data.found ? [data.box] : []);
+    if (tally) tally.fixes.push(data.fixMs);
+  }
+  if (tally) tally.cuts.push(data.cutMs);
+  if (data.frame) {
+    show(data.frame);
+    for (let i = 0; i < data.slots; i += 1) pending.push(data.frame);
+  }
+  $('mouth').style.opacity = data.missed ? 0.4 : 1;
+  // A second of fixes without the face a person picked: it left the picture, or the scene changed.
+  if (mode === 'video' && reading && data.missed >= 8) return lostFace();
+  pump();
+  resume();
+}
+
+// The model's frame on the page: 48x48 and grey, as the model gets it.
+function show(frame) {
+  const canvas = $('mouth'), side = Math.sqrt(frame.length), image = new ImageData(side, side);
+  [canvas.width, canvas.height] = [side, side];
+  for (let i = 0; i < frame.length; i += 1) {
+    const level = Math.round((frame[i] * 0.165 + 0.421) * 255);
+    image.data.set([level, level, level, 255], 4 * i);
+  }
+  canvas.getContext('2d').putImageData(image, 0, 0);
+}
+
+// Boxes around faces, in the pixels of the pictures the eyes get.
+function mark(boxes) {
+  const scale = Math.min(1, 1280 / Math.max(picture.videoWidth, picture.videoHeight));
+  [marks.width, marks.height] = [Math.round(picture.videoWidth * scale), Math.round(picture.videoHeight * scale)];
+  const context = marks.getContext('2d');
+  context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--mark');
+  context.lineWidth = Math.max(2, marks.width / 200);
+  for (const [left, top, right, bottom] of boxes) context.strokeRect(left, top, right - left, bottom - top);
+}
+
+// Send the model what has arrived, unless it is still at work: then the frames wait and go together. The end is
+// sent once the eyes have answered every picture, so the last word's frames are in it.
 function pump() {
-  if (waiting || !(pending.length || ending)) return;
+  const end = ending && !unseen;
+  if (waiting || !(pending.length || end)) return;
   const each = loaded.frame_size ** 2, pixels = new Float32Array(pending.length * each);
-  pending.forEach((picture, i) => pixels.set(picture, i * each));
-  model.postMessage({ pixels, count: pending.length, end: ending }, [pixels.buffer]);
-  [waiting, ending, pending] = [true, false, []];
+  pending.forEach((frame, i) => pixels.set(frame, i * each));
+  model.postMessage({ pixels, count: pending.length, end }, [pixels.buffer]);
+  [waiting, pending] = [true, []];
+  if (end) ending = false;
+}
+
+// A video that waited goes on once the eyes are free and the model is within five seconds of it.
+function resume() {
+  if (held && reading && unseen <= 1 && pending.length < 125) {
+    held = false;
+    picture.play();
+  }
 }
 
 function heard({ data }) {
@@ -117,95 +199,215 @@ function heard({ data }) {
   else if (data.idle) {
     waiting = false;
     pump();
+    resume();
   } else {
-    // An answer: the utterance so far, replacing the draft; when the utterance is over it moves to the list below.
-    const { read, over, stopped } = data;
-    if (read) {
-      tally.passes += 1;
-      const took = read.ms.frontend + read.ms.encoder + read.ms.decoder, seconds = (performance.now() - tally.began) / 1000;
-      tally.last = { seconds: +(read.frames / 25).toFixed(1), pass_ms: Math.round(took), frontend_ms: Math.round(read.ms.frontend), encoder_ms: Math.round(read.ms.encoder), decoder_ms: Math.round(read.ms.decoder) };
-      document.getElementById('numbers').textContent = `Last pass: ${(took / 1000).toFixed(2)} s for ${tally.last.seconds} s of video. Camera ${(tally.camera / seconds).toFixed(0)} frames a second; mouth found ${(tally.fixes.length / seconds).toFixed(0)} times a second, ${median(tally.fixes).toFixed(0)} ms each.`;
-      draft.textContent = over ? '' : read.text;
-      if (over && read.text) {
-        const said = document.createElement('p');
-        said.textContent = read.text;
-        document.getElementById('said').prepend(said);
+    // An answer: paragraphs that ended join the list; the one being spoken is the draft, its settled words in
+    // ink and the ones a later read may still change in grey.
+    const { read, stopped } = data;
+    const seconds = (performance.now() - tally.began) / 1000, behind = Math.max(0, (slots - read.upto) / 25);
+    tally.reads += 1;
+    const numbers = { read_ms: Math.round(read.ms), read_video_s: +(read.frames / 25).toFixed(1), behind_s: +behind.toFixed(1), source_fps: +((tally.last - tally.first) / seconds).toFixed(1),
+      pictures_fps: +(tally.pictures / seconds).toFixed(1), pictures_lost: tally.lost, fixes_fps: +(tally.fixes.length / seconds).toFixed(1), fix_ms: +median(tally.fixes).toFixed(1), cut_ms: +median(tally.cuts).toFixed(1) };
+    $('numbers').textContent = `${numbers.pictures_fps} pictures a second read${tally.lost ? `, ${tally.lost} lost` : ''}; face found in ${numbers.fix_ms.toFixed(0)} ms, mouth cut in ${numbers.cut_ms.toFixed(0)} ms. Last read: ${(read.ms / 1000).toFixed(1)} s for ${numbers.read_video_s} s of video, ${numbers.behind_s} s behind.`;
+    for (const { text, from, to } of read.over) {
+      const said = document.createElement('p');
+      if (mode === 'video') {
+        const time = document.createElement('time');
+        time.textContent = clock(origin / 1000 + from / 25);
+        said.append(time);
       }
+      said.append(text);
+      $('said').append(said);
+      report({ threads, frame_size: loaded.frame_size, face_on: faceOn, paragraph_s: +((to - from) / 25).toFixed(1), reads: tally.reads, ...numbers });
     }
-    if (over) {
-      const seconds = (performance.now() - tally.began) / 1000;
-      report({ threads, frame_size: loaded.frame_size, face_on: faceOn, ...tally.last, passes: tally.passes, wait_after_stop_ms: stopped ? Math.round(performance.now() - stoppedAt) : null,
-        camera_fps: +(tally.camera / seconds).toFixed(1), fixes_fps: +(tally.fixes.length / seconds).toFixed(1), fix_ms: +median(tally.fixes).toFixed(1), fixes_without_a_face: tally.missing });
-    }
+    $('firm').textContent = read.firm;
+    $('loose').textContent = read.firm && read.loose ? ` ${read.loose}` : read.loose;
+    draft.scrollIntoView({ block: 'nearest' });
     if (stopped) {
-      draft.textContent = '';
-      button.textContent = 'Start';
-      button.disabled = false;
-      status('Press Start and say another sentence.');
+      report({ threads, frame_size: loaded.frame_size, face_on: faceOn, stopped_after_s: +seconds.toFixed(1), wait_after_stop_ms: Math.round(performance.now() - stoppedAt), reads: tally.reads, ...numbers });
+      ready();
     }
   }
 }
 
 function start() {
-  [reading, pending, slots] = [true, [], 0];
-  tally = { began: performance.now(), camera: 0, fixes: [], missing: 0, passes: 0, last: null };
-  draft.textContent = '';
+  [reading, pending, slots, held] = [true, [], 0, false];
+  tally = { began: performance.now(), pictures: 0, lost: 0, fixes: [], cuts: [], reads: 0, first: 0, last: 0 };
+  $('firm').textContent = $('loose').textContent = '';
   button.textContent = 'Stop';
-  status('Reading. Say a sentence, then press Stop.');
+  button.disabled = false;
+  $('useCamera').disabled = $('useVideo').disabled = true;
   stayAwake();
+  if (mode === 'camera') return status('Reading. Speak; press Stop when done.');
+  status('Reading the face you picked.');
+  picture.controls = false;
+  picture.play();
 }
 
 function stop() {
   [reading, ending, stoppedAt] = [false, true, performance.now()];
   button.disabled = true;
   status('Finishing…');
+  if (mode === 'video') picture.pause();
   pump();
+}
+
+// Nothing is being read: say what the button does next.
+function ready() {
+  button.disabled = false;
+  $('useCamera').disabled = $('useVideo').disabled = false;
+  if (mode === 'camera') {
+    button.textContent = 'Start';
+    return status(tally ? 'Press Start to read again.' : 'Ready. Press Start and speak.');
+  }
+  picture.controls = true;
+  button.textContent = 'Find faces';
+  if (picture.ended) status('The video is over. Choose another with Video file, or move it back and press Find faces.');
+}
+
+function lostFace() {
+  const at = clock(picture.currentTime);
+  stop();
+  status(`Lost the face at ${at}. Press Find faces to pick it again.`);
 }
 
 // A phone that dims its screen stops the camera, so ask it to stay awake.
 const stayAwake = async () => { try { await navigator.wakeLock.request('screen'); } catch (error) { /* It may dim. */ } };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible' && reading) stop(); });
 
-async function turnOn() {
+// The model's worker says when it is loaded and its output checked.
+async function openModel() {
+  if (model) return;
+  model = new Worker('live.js');
+  await new Promise((resolve, reject) => {
+    model.onmessage = (event) => {
+      if (event.data.failed) return reject(new Error(event.data.failed));
+      heard(event);
+      if (event.data.ready) resolve();
+    };
+    model.onerror = (event) => reject(new Error(event.message || 'the model worker stopped'));
+    model.postMessage({ base: location.href.split('?')[0], threads });
+  });
+  model.onmessage = heard;
+  model.onerror = (event) => failed(event.message || 'the model worker stopped');
+  report({ threads, ...loaded });
+}
+
+// The eyes' worker says when face tracking is ready. One worker serves the camera and every video.
+async function openEyes() {
+  if (eyes) return eyes.postMessage({ follow: null, chosen: false });
+  const opened = new Worker('eyes.js'), size = (await made).resolution;
+  await new Promise((resolve, reject) => {
+    opened.onmessage = ({ data }) => {
+      if (data.failed) return reject(new Error(data.failed));
+      faceOn = data.ready;
+      resolve();
+    };
+    opened.onerror = (event) => reject(new Error(event.message || 'the face worker stopped'));
+    opened.postMessage({ folder: new URL('ort/', location.href).href, size });
+  });
+  opened.onmessage = seen;
+  opened.onerror = (event) => failed(event.message || 'the face worker stopped');
+  eyes = opened;
+}
+
+async function turnOnCamera() {
   button.disabled = true;
   try {
     await stayAwake();
     status('Asking for the camera…');
-    camera.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } });
-    await camera.play();
+    picture.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+    await picture.play();
     status('Starting face tracking…');
-    const face = await faceLandmarker(new URL('ort/', location.href).href);
-    faceOn = face.delegate;
-    const made = await (await fetch('model/export.json', { cache: 'no-store' })).json();
-    mouth = new Mouth(face.tracker, made.resolution, document.getElementById('mouth'));
-    camera.requestVideoFrameCallback(frame);
-    // The model lives in a worker (live.js), which says when it is loaded and its output checked.
-    model = new Worker('live.js');
-    await new Promise((resolve, reject) => {
-      model.onmessage = (event) => {
-        if (event.data.failed) return reject(new Error(event.data.failed));
-        heard(event);
-        if (event.data.ready) resolve();
-      };
-      model.onerror = (event) => reject(new Error(event.message || 'the model worker stopped'));
-      model.postMessage({ base: location.href.split('?')[0], threads });
-    });
-    model.onmessage = heard;
-    model.onerror = (event) => failed(event.message || 'the model worker stopped');
-    report({ threads, face_on: faceOn, ...loaded });
-    button.textContent = 'Start';
+    await openEyes();
+    await openModel();
     button.onclick = () => (reading ? stop() : start());
-    button.disabled = false;
-    status('Ready. Press Start and say a sentence.');
+    ready();
   } catch (error) {
-    failed(String(error && error.message ? error.message : error));
+    failed(problem(error));
   }
 }
-fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json()).then((made) => {
-  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
-  document.getElementById('size').textContent = `about ${Math.round(megabytes)}`;
+
+// Video: the faces in the picture now showing, drawn for a person to click.
+async function findFaces() {
+  button.disabled = true;
+  const bitmap = await snapshot();
+  faces = await new Promise((resolve) => {
+    asked = resolve;
+    eyes.postMessage({ look: bitmap }, [bitmap]);
+  });
+  asked = null;
+  mark(faces.map((face) => face.box));
+  button.disabled = false;
+  status(faces.length ? 'Click the face to read.' : 'No face in this picture. Move the video to where the person shows, then press Find faces.');
+}
+
+async function openVideo(file) {
+  button.disabled = true;
+  try {
+    $('said').replaceChildren();
+    $('firm').textContent = $('loose').textContent = '';
+    tally = null;
+    picture.src = URL.createObjectURL(file);
+    picture.muted = true;  // No sound is played or used.
+    await new Promise((resolve, reject) => {
+      picture.onloadeddata = resolve;
+      picture.onerror = () => reject(new Error('this browser cannot play that file'));
+    });
+    $('about').textContent = file.name.length > 40 ? `${file.name.slice(0, 37)}…` : file.name;
+    status('Starting face tracking…');
+    await openEyes();
+    await openModel();
+    button.textContent = 'Find faces';
+    button.onclick = () => (reading ? stop() : findFaces().catch((error) => failed(problem(error))));
+    picture.controls = true;
+    await findFaces();
+  } catch (error) {
+    failed(problem(error));
+  }
+}
+
+marks.onclick = (event) => {
+  if (mode !== 'video' || reading || !faces.length) return;
+  const x = event.offsetX / marks.clientWidth * marks.width, y = event.offsetY / marks.clientHeight * marks.height;
+  const inside = faces.filter(({ box }) => x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3]);
+  if (!inside.length) return;
+  const near = (face) => Math.hypot(face.middle[0] - x, face.middle[1] - y);
+  const face = inside.reduce((best, one) => (near(one) < near(best) ? one : best));
+  eyes.postMessage({ follow: face.middle, chosen: true, width: face.box[2] - face.box[0] });
+  faces = [];
+  start();
+};
+picture.onended = () => { if (reading) stop(); };
+$('file').onchange = () => { if ($('file').files[0]) openVideo($('file').files[0]); };
+
+function use(next) {
+  mode = next;
+  $('useCamera').className = next === 'camera' ? 'on' : '';
+  $('useVideo').className = next === 'video' ? 'on' : '';
+  if (picture.srcObject) picture.srcObject.getTracks().forEach((track) => track.stop());
+  picture.srcObject = null;
+  picture.removeAttribute('src');
+  picture.controls = false;
+  [faces, tally] = [[], null];
+  mark([]);
+  $('said').replaceChildren();
+  $('firm').textContent = $('loose').textContent = $('numbers').textContent = '';
+  $('stage').className = next === 'camera' ? 'stage mirror' : 'stage';
+  $('mouth').className = next === 'camera' ? 'mirror' : '';
+  $('about').textContent = next === 'camera' ? 'Camera' : 'Video';
+  button.disabled = false;
+  button.textContent = next === 'camera' ? (model ? 'Turn on the camera' : 'Turn on the camera and load the model') : 'Choose a video';
+  button.onclick = next === 'camera' ? turnOnCamera : () => $('file').click();
+  status('');
+}
+$('useCamera').onclick = () => use('camera');
+$('useVideo').onclick = () => use('video');
+made.then((exported) => {
+  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx'].reduce((sum, name) => sum + exported.megabytes[name], 0);
+  $('size').textContent = `about ${Math.round(megabytes)}`;
 }).catch(() => null);
-button.onclick = turnOn;
+use('camera');
 </script>
 </body>
 </html>

@@ -29,12 +29,14 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     page = urllib.request.urlopen(address + '/?auto')
     assert b'Lipreader speed test' in page.read()
     assert b'Lipreader live test' in urllib.request.urlopen(address + '/live').read()
-    # Each page's worker, and everything a page or a worker loads from here.
-    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'loader.js', 'reading.js', 'mouth.js')}
-    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js'])):
+    # Each worker, and everything a page or a worker loads from here.
+    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'loader.js', 'reading.js', 'mouth.js')}
+    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js'])):
         assert re.search(r'importScripts\(([^)]*)\)', scripts[worker]).group(1).replace("'", '').split(', ') == needs
-    for either in ('/', '/live'):
-        assert re.findall(r'<script src="([^"]+)">', urllib.request.urlopen(address + either).read().decode()) == ['mouth.js']
+    for either, needs in (('/', ['mouth.js']), ('/live', [])):
+        html = urllib.request.urlopen(address + either).read().decode()
+        assert re.findall(r'<script src="([^"]+)">', html) == needs
+        assert all(worker in scripts for worker in re.findall(r"new Worker\('([^']+)'\)", html))
     # Without these two headers a browser gives the page one CPU thread.
     assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
     assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'

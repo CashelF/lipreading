@@ -1,6 +1,6 @@
 // The model's side of the live page, in its own worker: it loads the exported files and checks their output
-// (loader.js), then turns the mouth frames the page sends into text (reading.js). The page keeps its own thread
-// for the camera, face tracking and the screen.
+// (loader.js), then turns the mouth frames the page sends into words as they arrive (reading.js). The page keeps
+// its own thread for the camera and the screen, and a third worker finds the face (eyes.js).
 importScripts('loader.js', 'reading.js');
 
 let reader = null;
@@ -12,19 +12,12 @@ async function load({ base, threads }) {
   postMessage({ ready: model.loaded });
 }
 
-// The page sends the frames that arrived since it last sent any, and `end` when the speaker stopped; it sends
-// again only after `idle`. Each answer is the whole utterance so far as text. `over` says the utterance ended
-// there: because the speaker stopped (`stopped`), or because it is full, and then the frames after it start the next.
+// The page sends the frames that arrived since it last sent any, and `end` when the camera or the video stopped; it
+// sends again only after `idle`. A read follows when one is due (reading.js decides), and its answer goes back.
 async function take({ pixels, count, end }) {
-  const each = reader.size * reader.size;
-  let from = 0;
-  do {
-    from += reader.add(pixels.subarray(from * each), count - from);
-    const stopped = end && from >= count, over = stopped || reader.frames.length >= reader.longest;
-    const read = await reader.read();
-    postMessage({ read: read && { text: read.text, frames: read.frames, ms: read.ms }, over, stopped });
-    if (over) reader.reset();
-  } while (from < count);
+  reader.add(pixels, count);
+  if (end || reader.due()) postMessage({ read: await reader.read(end), stopped: end });
+  if (end) reader.reset();
   postMessage({ idle: true });
 }
 

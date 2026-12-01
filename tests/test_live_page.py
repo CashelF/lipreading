@@ -1,5 +1,5 @@
-"""The live page's JavaScript against the Python it copies: frame shrinking, face alignment, the CTC score and
-the search over candidate sentences.
+"""The live page's JavaScript: its frame shrinking and face alignment against the Python they copy, and its
+reader's rules on a made-up model.
 
 Runs in the model environment (.venv-model) where Node is installed; skipped elsewhere.
 """
@@ -14,15 +14,11 @@ import pytest
 torch = pytest.importorskip('torch')
 pytest.importorskip('torchaudio')
 
-import torch.nn.functional as F
-
-from training.model import LipReader, shrink
+from training.model import shrink
 
 NODE = shutil.which('node')
 pytestmark = pytest.mark.skipif(NODE is None, reason='needs Node')
 PAGE = Path(__file__).resolve().parents[1] / 'training/phone_test'
-# Torch 2.9.1's CPU CTC loss crashes with several OpenMP threads on this machine.
-torch.set_num_threads(1)
 
 
 def in_page(script: str, given: dict, tmp_path):
@@ -56,54 +52,88 @@ def test_alignment_recovers_a_turn_a_scale_and_a_shift(tmp_path):
     assert got == pytest.approx([a, b, 40, -25], abs=1e-3)
 
 
-def test_ctc_score_is_torchs(tmp_path):
-    frames, vocabulary = 30, 12
-    log_probs = torch.randn(frames, vocabulary, generator=torch.Generator().manual_seed(2)).log_softmax(-1)
-    # A repeated piece needs a blank between; the last is longer than the clip can hold, which Torch scores as infinite.
-    targets = [[3], [5, 5, 7], [2, 9, 9, 9, 4, 1], list(range(1, 12)) * 3]
-    got = in_page('return given.targets.map((words) => ctcLogLikelihood(Float32Array.from(given.scores), given.frames, given.vocabulary, words));',
-                  {'scores': log_probs.flatten().tolist(), 'frames': frames, 'vocabulary': vocabulary, 'targets': targets}, tmp_path)
-    for words, mine in zip(targets, got):
-        loss = F.ctc_loss(log_probs[:, None], torch.tensor([words]), torch.tensor([frames]), torch.tensor([len(words)]), blank=0, reduction='sum')
-        assert (mine is None and math.isinf(float(loss))) or mine == pytest.approx(-float(loss), abs=1e-3)  # JSON has no infinity.
+# The reader on a made-up model whose CTC head says, for each frame, the piece written into the frame itself
+# (0 is blank), whatever surrounds it. So what the reader should say is known, however the frames arrive.
+PIECES = ['<blank>', '<unk>', '\u2581go', 'ing', '\u2581to', '\u2581the', '\u2581shop', 's']
+READ = """
+  globalThis.ort = { Tensor: class { constructor(type, data, dims) { Object.assign(this, { data, dims }); } } };
+  const vocabulary = given.pieces.length + 1;
+  const model = { made: { resolution: 2 },
+    frontend: { run: async ({ video }) => {
+      const features = new Float32Array(video.dims[1] * 768);
+      for (let t = 0; t < video.dims[1]; t += 1) features[t * 768] = video.data[t * 4];
+      return { features: { getData: async () => features } };
+    } },
+    encoder: { run: async ({ features }) => {
+      const ctc = new Float32Array(features.dims[1] * vocabulary);
+      for (let t = 0; t < features.dims[1]; t += 1) ctc[t * vocabulary + features.data[t * 768]] = 1;
+      return { ctc: { getData: async () => ctc } };
+    } } };
+  const reader = new Reader(model, given.pieces), answers = [], held = [];
+  for (let from = 0; from < given.stream.length; from += given.step) {
+    const some = given.stream.slice(from, from + given.step), end = from + given.step >= given.stream.length;
+    reader.add(Float32Array.from(some.flatMap((piece) => [piece, 0, 0, 0])), some.length);
+    reader.rate = { ...given.rate };  // As slow as the test says, whatever this machine is.
+    if (end || reader.due()) answers.push(await reader.read(end));
+    held.push(reader.frames.length);
+  }
+  return { answers, held };
+"""
+FAST, SLOW = {'frontend': 1, 'encoder': 3}, {'frontend': 9, 'encoder': 18}  # Milliseconds a frame: a desktop and a phone.
 
 
-def test_search_picks_the_trainers_sentence(tmp_path):
-    # Both searches get the same made-up decoder, whose next-piece scores depend on the last piece only, and the
-    # same made-up CTC scores, 36 times over. The cases are close races between sentences of a few pieces, so a
-    # changed weight, bonus, width or stopping rule picks another sentence somewhere: `ending` makes sentences end
-    # sooner (at 0 they run to the limit), no sentence is empty, and a third of the clips are too short for their
-    # sentences, which the CTC head then cannot score.
-    vocabulary = 41
-    model = LipReader(vocabulary, keep=[0], dim=32, layers=1, heads=2, decoder_layers=1).eval()
-    cases, wanted = [], []
-    for seed in range(36):
-        generator = torch.Generator().manual_seed(seed)
-        frames = 3 if seed % 3 == 2 else 40
-        table = torch.randn(vocabulary, vocabulary, generator=generator)
-        table[:, model.sos_eos] += (0.0, 1.0, 1.5, 2.5)[seed % 4]
-        table[model.sos_eos, model.sos_eos] = -30
-        table = table.log_softmax(-1)
-        ctc = torch.randn(1, frames, vocabulary, generator=generator)
-        ctc[..., 0] += 1
-        ctc = ctc.log_softmax(-1)
-        model.decode_step = lambda tokens, states, padding: table[tokens]
-        model.__dict__['ctc'] = lambda states: ctc
-        wanted.append(model.search(torch.zeros(1, frames, 32), beam=3))
-        cases.append({'table': table.tolist(), 'ctc': ctc.flatten().tolist(), 'frames': frames})
-    got = in_page("""
-      globalThis.ort = { Tensor: class { constructor(type, data, dims) { Object.assign(this, { data, dims }); } } };
-      const answers = [];
-      for (const { table, ctc, frames } of given.cases) {
-        const decoder = { run: async ({ tokens }) => {
-          const [beams, length] = tokens.dims, scores = [];
-          for (let row = 0; row < beams; row += 1) scores.push(...table[Number(tokens.data[row * length + length - 1])]);
-          return { scores: { getData: async () => Float32Array.from(scores) } };
-        } };
-        const reader = new Reader({ made: { resolution: 48 }, decoder }, Array(table.length - 1).fill('x'), 3);
-        answers.push(await reader.search(null, Float32Array.from(ctc), frames));
-      }
-      return answers;""", {'cases': cases}, tmp_path)
-    assert got == wanted
-    lengths = sorted(len(words) for words in wanted)
-    assert 0 < lengths[0] < 10 and lengths[-1] == 120  # Sentences that ended and sentences that ran to the limit.
+def spoken(words, gap=6):
+    """A stream of frames saying ``words`` (lists of piece ids), a piece every ``gap`` frames, and what that reads as."""
+    stream = []
+    for word in words:
+        for piece in word:
+            stream += [piece, piece] + [0] * (gap - 2)  # A piece shows for two frames: one sign, not two.
+    return stream, ' '.join(''.join(PIECES[piece] for piece in word).replace('\u2581', '') for word in words)
+
+
+def read(stream, rate, step, tmp_path):
+    return in_page(READ, {'pieces': PIECES, 'stream': stream, 'step': step, 'rate': rate}, tmp_path)
+
+
+@pytest.mark.parametrize('rate', [FAST, SLOW])
+def test_a_quiet_stream_gets_no_words_and_is_let_go_of(rate, tmp_path):
+    got = read([0] * 500, rate, 5, tmp_path)
+    assert got['answers'] and all(not answer['over'] and answer['firm'] == answer['loose'] == '' for answer in got['answers'])
+    assert max(got['held']) < 200  # Not the 500 frames that arrived: only what a word starting now could need.
+
+
+@pytest.mark.parametrize('rate,step', [(FAST, 5), (FAST, 40), (SLOW, 5), (SLOW, 40)])
+def test_every_word_is_said_once_however_the_frames_arrive(rate, step, tmp_path):
+    sentence = [[2, 3], [4], [5], [6, 7], [4], [2], [4], [5], [6]] * 5  # 18 seconds without a pause.
+    stream, text = spoken(sentence)
+    got = read([0] * 40 + stream + [0] * 3, rate, step, tmp_path)
+    said = ' '.join(part['text'] for answer in got['answers'] for part in answer['over'])
+    assert said == text
+    # Settled words only grow, and they are the start of what is said in the end.
+    firm = [answer['firm'] for answer in got['answers'][:-1]]
+    assert all(later.startswith(earlier) for earlier, later in zip(firm, firm[1:]))
+    assert all(text.startswith(answer['firm']) for answer in got['answers'][:-1])
+
+
+def test_a_slow_device_settles_words_sooner_and_reads_less_often(tmp_path):
+    stream, _ = spoken([[2, 3], [4], [5], [6, 7], [4], [2], [4], [5], [6]] * 5)
+    unsettled, reads = {}, {}
+    for name, rate in (('fast', FAST), ('slow', SLOW)):
+        answers = read(stream, rate, 5, tmp_path)['answers']
+        unsettled[name] = max(len(answer['loose'].split()) for answer in answers)
+        reads[name] = len(answers)
+    # A fast device re-reads up to 6 seconds of words; a slow one cannot afford more than the last second or two.
+    assert unsettled['slow'] < 12 < unsettled['fast']
+    assert reads['fast'] > 2 * reads['slow'] > 4
+
+
+def test_a_pause_ends_the_paragraph_and_says_where_it_was(tmp_path):
+    first, first_text = spoken([[2, 3], [4], [5], [6]])
+    second, second_text = spoken([[2], [4], [5], [6, 7]])
+    got = read([0] * 50 + first + [0] * 60 + second + [0] * 60, FAST, 5, tmp_path)
+    parts = [part for answer in got['answers'] for part in answer['over']]
+    assert [part['text'] for part in parts] == [first_text, second_text]
+    # Each paragraph's place in the stream, within a margin of its first and last piece.
+    starts = [50, 50 + len(first) + 60]
+    for part, start, stream in zip(parts, starts, (first, second)):
+        assert start - 10 <= part['from'] <= start and start + len(stream) - 10 <= part['to'] <= start + len(stream) + 10

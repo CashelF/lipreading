@@ -1,125 +1,155 @@
-// From mouth frames to text in the browser, for the live page's worker (live.js). It does what
-// training/model.py's LipReader does on video: the front end, the encoder, then a search over candidate
-// sentences with the decoder, rescored with the CTC head. Uses the global `ort` and nothing of a worker.
+// From mouth frames to text in the browser, for the live page's worker (live.js): the model's front end and encoder,
+// and the words its CTC head finds, read as the video arrives.
+//
+// The words come from the CTC head, not from the decoder training/model.py searches with. The decoder writes a
+// sentence for any video: for a still mouth, and past the end of what was said, it invents one and repeats it.
+// The CTC head stays blank until someone speaks and says where in time each piece is, so words can settle one
+// by one while the video goes on. On held-out clips read whole it gets 1.7 points more words wrong than the
+// decoder (docs/TRAINING.md). Uses the global `ort` and nothing of a worker.
 
-// log p(words | clip) by the CTC head: the forward algorithm over the frames' log-probabilities (T x V, blank 0).
-function ctcLogLikelihood(logProbs, frames, vocabulary, words) {
-  const labels = [0];
-  for (const word of words) labels.push(word, 0);
-  const count = labels.length;
-  let alpha = new Float64Array(count).fill(-Infinity);
-  alpha[0] = logProbs[0];
-  if (count > 1) alpha[1] = logProbs[labels[1]];
-  const add = (a, b) => (a === -Infinity ? b : b === -Infinity ? a : Math.max(a, b) + Math.log1p(Math.exp(-Math.abs(a - b))));
-  for (let t = 1; t < frames; t += 1) {
-    const next = new Float64Array(count).fill(-Infinity);
-    for (let s = 0; s < count; s += 1) {
-      let reach = alpha[s];
-      if (s > 0) reach = add(reach, alpha[s - 1]);
-      if (s > 1 && labels[s] !== 0 && labels[s] !== labels[s - 2]) reach = add(reach, alpha[s - 2]);
-      if (reach !== -Infinity) next[s] = reach + logProbs[t * vocabulary + labels[s]];
-    }
-    alpha = next;
-  }
-  return count > 1 ? add(alpha[count - 1], alpha[count - 2]) : alpha[0];
-}
+// In frames, 25 a second. Chosen on held-out clips and the local recordings (docs/TRAINING.md).
+const MARGIN = 8;     // Read again from this far before the first word not settled: a word starts before its sign.
+const KEEP = 20;      // A word is not settled before it is this far back.
+const PAUSE = 30;     // This long without a sign of speech ends the paragraph.
+const IDLE = 20;      // Kept while nobody speaks: a word shows no sign until about this far in.
+const LEAST = 12;     // New frames before another read: half a second.
+const MOST = 150;     // With this many new frames a read starts even on a device that cannot afford it.
+const CONTEXT = 75;   // Settled frames read along as context, when the device can afford them.
+const LONGEST = 400;  // One read takes 16 seconds at most, as long as the longest clips the model learned from.
+const USE = 0.9;      // The share of real time reading may take, so a device never falls further behind.
+const SPARE = 15;     // Unsettled frames a device may re-read, times its speed: 6 s at ten times real time, 1 s at 1.5.
+const SETTLE = 150;   // No word stays unsettled longer than this.
 
 class Reader {
   // model: what loader.js's loadModel returns. pieces: the vocabulary's pieces by id (the export's pieces.json).
-  constructor(model, pieces, beam = 3) {
-    Object.assign(this, { model, pieces, beam, size: model.made.resolution, width: 768, longest: 400 });
-    this.marker = pieces.length;  // The id after the last piece starts and ends a sentence.
+  constructor(model, pieces) {
+    Object.assign(this, { model, pieces, size: model.made.resolution, width: 768 });
+    // Milliseconds per frame, measured at every read. Until the first, assume a fast device: it reads at once and knows.
+    this.rate = { frontend: 1, encoder: 4 };
     this.reset();
   }
 
   reset() {
-    this.frames = [];   // One Float32Array (size x size) per frame of the utterance so far.
+    this.frames = [];     // One Float32Array (size x size) per frame not yet let go of.
     this.features = new Float32Array(0);
-    this.settled = 0;   // Features before this frame will not change when more frames arrive.
-    this.latest = null; // What read() last answered, kept until more frames arrive.
+    this.seen = 0;        // Features before this frame (counted in `frames`) will not change when more frames arrive.
+    this.first = 0;       // Where frames[0] is in the stream. Everything below counts frames of the stream.
+    this.floor = 0;       // Nothing before this is read again: a pause or quiet lies before it.
+    this.upto = 0;        // Read so far.
+    this.settled = 0;     // Pieces before this are settled.
+    this.paragraph = [];  // The settled pieces of the paragraph being spoken: [piece, frame].
   }
 
-  // pixels: `count` normalized frames, size x size each, in one Float32Array. An utterance holds 16 seconds, as long
-  // as the longest clips the model learned from; answers how many frames it took, for the caller to start the next
-  // utterance with the rest.
+  // pixels: `count` normalized frames, size x size each, in one Float32Array.
   add(pixels, count) {
-    const each = this.size * this.size, taken = Math.min(count, this.longest - this.frames.length);
-    for (let i = 0; i < taken; i += 1) this.frames.push(pixels.subarray(i * each, (i + 1) * each));
-    return taken;
+    const each = this.size * this.size;
+    for (let i = 0; i < count; i += 1) this.frames.push(pixels.subarray(i * each, (i + 1) * each));
+  }
+
+  get arrived() { return this.first + this.frames.length; }
+
+  // Frames the encoder may take in a read that `fresh` frames of new video pay for.
+  afford(fresh) {
+    return Math.floor((USE * 40 - this.rate.frontend) * fresh / this.rate.encoder);
+  }
+
+  // Whether to read now: enough is new, and the device can afford everything not settled.
+  due() {
+    const fresh = this.arrived - this.upto, unsettled = this.arrived - Math.max(this.floor, this.settled - MARGIN);
+    return fresh >= LEAST && (fresh >= MOST || this.afford(fresh) >= unsettled);
   }
 
   // The front end sees two frames either side of each frame and nothing else of time, so only frames from two
   // before the first unsettled one are run again; the last two stay unsettled until more frames arrive.
   async see() {
-    const count = this.frames.length, from = Math.max(0, this.settled - 2), each = this.size * this.size;
+    const count = this.frames.length, from = Math.max(0, this.seen - 2), each = this.size * this.size;
     const video = new Float32Array((count - from) * each);
     for (let t = from; t < count; t += 1) video.set(this.frames[t], (t - from) * each);
     const seen = await (await this.model.frontend.run({ video: new ort.Tensor('float32', video, [1, count - from, this.size, this.size]) })).features.getData();
     const features = new Float32Array(count * this.width);
-    features.set(this.features.subarray(0, this.settled * this.width));
-    features.set(seen.subarray((this.settled - from) * this.width), this.settled * this.width);
+    features.set(this.features.subarray(0, this.seen * this.width));
+    features.set(seen.subarray((this.seen - from) * this.width), this.seen * this.width);
     this.features = features;
-    this.settled = Math.max(0, count - 2);
+    this.seen = Math.max(0, count - 2);
+    return count - from;
   }
 
-  // The search of LipReader.search: keep `beam` candidate sentences, extend each by its `beam` likeliest pieces,
-  // stop when `beam` have ended, then rescore the ended ones with the CTC head and a bonus per piece.
-  async search(memory, ctc, frames) {
-    const vocabulary = this.marker + 1;
-    let beams = [{ tokens: [this.marker], total: 0 }], ended = [];
-    for (let step = 0; step < 120; step += 1) {
-      const tokens = new ort.Tensor('int64', BigInt64Array.from(beams.flatMap((one) => one.tokens), BigInt), [beams.length, beams[0].tokens.length]);
-      const scores = await (await this.model.decoder.run({ memory, tokens })).scores.getData();
-      const next = [];
-      beams.forEach((one, row) => {
-        const likeliest = [];
-        for (let piece = 0; piece < vocabulary; piece += 1) {
-          const score = scores[row * vocabulary + piece];
-          if (likeliest.length < this.beam || score > likeliest[likeliest.length - 1][0]) {
-            likeliest.push([score, piece]);
-            likeliest.sort((a, b) => b[0] - a[0]);
-            likeliest.length = Math.min(likeliest.length, this.beam);
-          }
+  // The pieces the CTC head finds in frames [from, to) of the stream, each with the frame it first shows at:
+  // wherever its likeliest output is a piece and not the one before.
+  async find(from, to) {
+    const count = to - from, vocabulary = this.pieces.length + 1, start = (from - this.first) * this.width;
+    const ctc = await (await this.model.encoder.run({ features: new ort.Tensor('float32', this.features.slice(start, start + count * this.width), [1, count, this.width]) })).ctc.getData();
+    const found = [];
+    let before = 0;
+    for (let t = 0; t < count; t += 1) {
+      let best = 0;
+      for (let piece = 1; piece < vocabulary; piece += 1) if (ctc[t * vocabulary + piece] > ctc[t * vocabulary + best]) best = piece;
+      if (best && best !== before) found.push([best, from + t]);
+      before = best;
+    }
+    return found;
+  }
+
+  text(found) {
+    return found.map(([piece]) => this.pieces[piece]).join('').replace(/▁/g, ' ').trim();
+  }
+
+  // Reads what has arrived. `end`: the stream stops here. Answers:
+  //   over: paragraphs that ended in this read, each { text, from, to } with its place in the stream in frames;
+  //   firm and loose: the paragraph being spoken, its settled words and the ones a later read may still change.
+  // A paragraph ends at a pause or at `end`. While nobody speaks all three are empty.
+  async read(end = false) {
+    const start = performance.now(), arrived = this.arrived, fresh = arrived - this.upto, over = [];
+    const close = () => {
+      const [from, to] = [this.paragraph[0][1], this.paragraph[this.paragraph.length - 1][1]];
+      over.push({ text: this.text(this.paragraph), from: Math.max(0, from - MARGIN), to: Math.min(arrived, to + MARGIN) });
+      this.paragraph = [];
+    };
+    const ran = this.frames.length ? await this.see() : 0;
+    const looked = performance.now();
+    // Everything not settled is read; what the device can afford beyond that goes to settled frames before it, as context.
+    const need = Math.max(this.floor, this.settled - MARGIN);
+    const context = Math.min(CONTEXT, Math.max(0, this.afford(fresh) - (arrived - need)));
+    const begin = Math.max(this.floor, arrived - LONGEST, need - context, this.first);
+    let found = arrived - begin >= 12 ? (await this.find(begin, arrived)).filter(([, frame]) => frame >= this.settled) : [];
+    const now = performance.now();
+    this.upto = arrived;
+    if (!found.length) {
+      // Nobody speaking.
+      if (this.paragraph.length) close();
+      this.floor = Math.max(this.floor, arrived - IDLE);
+      this.settled = Math.max(this.settled, this.floor);
+    } else if (end || arrived - 1 - found[found.length - 1][1] >= PAUSE) {
+      this.paragraph.push(...found);
+      found = [];
+      close();
+      this.floor = Math.max(this.floor, arrived - IDLE);
+      this.settled = arrived;
+    } else {
+      // Words stay unsettled, and are read again with all that follows, for as long as the device can afford:
+      // the slower it is, the sooner a word settles. They settle up to the start of a word, never inside one.
+      const room = Math.min(SETTLE, Math.max(KEEP, SPARE * 40 / (this.rate.frontend + this.rate.encoder)));
+      for (let index = found.length - 1; index > 0; index -= 1) {
+        if (this.pieces[found[index][0]].startsWith('▁') && found[index][1] <= arrived - room) {
+          this.paragraph.push(...found.slice(0, index));
+          // Between the last settled piece and the first unsettled one: a later read places them a frame or two apart.
+          this.settled = (found[index - 1][1] + found[index][1] + 1) >> 1;
+          found = found.slice(index);
+          break;
         }
-        for (const [score, piece] of likeliest) next.push({ tokens: [...one.tokens, piece], total: one.total + score });
-      });
-      next.sort((a, b) => b.total - a.total);
-      beams = [];
-      for (const one of next.slice(0, this.beam)) (one.tokens[one.tokens.length - 1] === this.marker ? ended : beams).push(one);
-      if (!beams.length || ended.length >= this.beam) break;
-    }
-    let best = null;
-    for (const one of ended.length ? ended : beams) {
-      const words = one.tokens.slice(1).filter((piece) => piece !== this.marker);
-      let score = one.total + 0.5 * words.length;
-      if (words.length) {
-        const fit = ctcLogLikelihood(ctc, frames, vocabulary, words);
-        score = 0.9 * score + 0.1 * (fit === -Infinity ? 0 : fit);  // As the trainer scores it: an impossible fit counts as zero.
       }
-      if (!best || score > best.score) best = { score, words };
     }
-    return best.words;
-  }
-
-  // The utterance so far as text, or null while it is shorter than half a second.
-  async read() {
-    const count = this.frames.length;
-    if (count < 12) return null;
-    if (this.latest && this.latest.frames === count) return this.latest;
-    const ms = {};
-    let start = performance.now();
-    await this.see();
-    ms.frontend = performance.now() - start;
-    start = performance.now();
-    const read = await this.model.encoder.run({ features: new ort.Tensor('float32', this.features, [1, count, this.width]) });
-    const ctc = await read.ctc.getData();
-    ms.encoder = performance.now() - start;
-    start = performance.now();
-    const memory = (await this.model.memory.run({ states: read.states })).memory;
-    const tokens = await this.search(memory, ctc, count);
-    ms.decoder = performance.now() - start;
-    const text = tokens.map((piece) => this.pieces[piece]).join('').replace(/▁/g, ' ').trim();
-    this.latest = { tokens, text, frames: count, ms };
-    return this.latest;
+    // Let go of what no read will take again.
+    const gone = (end ? arrived : Math.max(this.floor, this.settled - MARGIN - CONTEXT, arrived - LONGEST)) - this.first;
+    if (gone > 0) {
+      this.frames.splice(0, gone);
+      this.features = this.features.slice(gone * this.width);
+      this.seen = Math.max(0, this.seen - gone);
+      this.first += gone;
+    }
+    // What this read took sets the pace of the next ones.
+    if (ran) this.rate.frontend = (looked - start) / ran;
+    if (arrived - begin >= 12) this.rate.encoder = (now - looked) / (arrived - begin);
+    return { over, firm: this.text(this.paragraph), loose: this.text(found), upto: arrived, ms: now - start, frames: arrived - begin };
   }
 }
