@@ -31,6 +31,11 @@ class Vocabulary:
     def decode(self, ids) -> str:
         return self.pieces.decode([int(i) for i in ids if 0 < int(i) < self.sos_eos])
 
+    def piece_texts(self) -> list[str]:
+        """Each id's piece, for decoding outside Python: join the pieces of an utterance, turn every '▁' into a
+        space and trim."""
+        return [self.pieces.id_to_piece(index) for index in range(self.sos_eos)]
+
 
 def train_vocabulary(lines, prefix: str | Path, size: int = 1000) -> Path:
     spm.SentencePieceTrainer.train(

@@ -127,6 +127,9 @@ def test_vocabulary_reserves_blank_and_sentence_marker(vocabulary):
     ids = words.encode('Please pass the SALT')
     assert ids and 0 not in ids and max(ids) < words.sos_eos == words.size - 1
     assert words.decode(ids + [words.sos_eos, 0]) == 'please pass the salt'
+    # A page decodes without SentencePiece, from the pieces alone.
+    pieces = words.piece_texts()
+    assert len(pieces) == words.sos_eos and ''.join(pieces[i] for i in ids).replace('▁', ' ').strip() == 'please pass the salt'
 
 
 UNUSABLE = [(5, SENTENCES[3]),                # shorter than min_frames

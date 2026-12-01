@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -27,7 +28,13 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     address, _ = served
     page = urllib.request.urlopen(address + '/?auto')
     assert b'Lipreader speed test' in page.read()
-    assert b'importScripts' in urllib.request.urlopen(address + '/model.js').read()  # The worker the page runs the model in.
+    assert b'Lipreader live test' in urllib.request.urlopen(address + '/live').read()
+    # Each page's worker, and everything a page or a worker loads from here.
+    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'loader.js', 'reading.js', 'mouth.js')}
+    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js'])):
+        assert re.search(r'importScripts\(([^)]*)\)', scripts[worker]).group(1).replace("'", '').split(', ') == needs
+    for either in ('/', '/live'):
+        assert re.findall(r'<script src="([^"]+)">', urllib.request.urlopen(address + either).read().decode()) == ['mouth.js']
     # Without these two headers a browser gives the page one CPU thread.
     assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
     assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'
@@ -38,7 +45,7 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
         assert urllib.request.urlopen(address + path).headers['Cache-Control'] == 'no-store'
 
 
-@pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/model/', '/other/export.json'])
+@pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/live.html', '/model/', '/other/export.json'])
 def test_serves_nothing_else(served, path):
     address, _ = served
     with pytest.raises(urllib.error.HTTPError) as error:
