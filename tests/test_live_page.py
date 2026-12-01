@@ -71,7 +71,7 @@ READ = """
     } } };
   const reader = new Reader(model, given.pieces), answers = [], held = [];
   for (let from = 0; from < given.stream.length; from += given.step) {
-    const some = given.stream.slice(from, from + given.step), end = from + given.step >= given.stream.length;
+    const some = given.stream.slice(from, from + given.step), end = !given.open && from + given.step >= given.stream.length;
     reader.add(Float32Array.from(some.flatMap((piece) => [piece, 0, 0, 0])), some.length);
     reader.rate = { ...given.rate };  // As slow as the test says, whatever this machine is.
     if (end || reader.due()) answers.push(await reader.read(end));
@@ -137,3 +137,17 @@ def test_a_pause_ends_the_paragraph_and_says_where_it_was(tmp_path):
     starts = [50, 50 + len(first) + 60]
     for part, start, stream in zip(parts, starts, (first, second)):
         assert start - 10 <= part['from'] <= start and start + len(stream) - 10 <= part['to'] <= start + len(stream) + 10
+
+
+def test_the_last_read_takes_its_full_context_when_nothing_new_arrived(tmp_path):
+    # A real model can read a stretch as blank that it read well with more video before it, and the last read's
+    # words are final. The made-up model reads the same either way, so this checks the frames the read takes.
+    stream, text = spoken([[2, 3], [4], [5], [6, 7], [4], [2], [4], [5], [6]] * 5)
+    got = in_page(READ.replace("return { answers, held };", """
+      const unsettled = reader.arrived - reader.settled;
+      reader.add(new Float32Array(0), 0);
+      answers.push(await reader.read(true));
+      return { answers, unsettled };"""), {'pieces': PIECES, 'stream': stream + [0], 'step': 12, 'rate': {'frontend': 0.5, 'encoder': 1.5}, 'open': True}, tmp_path)
+    *before, last = got['answers']
+    assert not any(answer['over'] for answer in before) and [part['text'] for part in last['over']] == [text]
+    assert last['frames'] >= got['unsettled'] + 75
