@@ -19,7 +19,7 @@ figcaption { color: var(--ink2); font-size: 12px; }
 /* Shown as a mirror; the model reads the picture unmirrored. */
 video, canvas { display: block; border-radius: 8px; background: #000; transform: scaleX(-1); }
 video { width: 100%; max-width: 320px; }
-canvas { width: 132px; height: 132px; image-rendering: pixelated; }
+canvas { width: 132px; height: 132px; image-rendering: pixelated; filter: grayscale(1); }  /* The model reads grey. */
 #status { font-weight: 600; color: var(--ink); }
 #draft, #said p { font-size: 20px; line-height: 1.35; margin: 8px 0; }
 #draft { min-height: 1.35em; }
