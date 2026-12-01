@@ -51,7 +51,7 @@ video { display: block; width: 100%; border-radius: 8px; background: #000; min-h
 <body>
 <main>
   <h1>Lipreader live test</h1>
-  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, drag the bar under it to any moment and click a face to read it from there; click another face whenever you want that one read. A file this browser cannot play, and any link, goes through this site's server, which makes a copy the browser can play and keeps it for a day.</p>
+  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, drag the bar under it to any moment and click a face to read it from there; click another face whenever you want that one read. A file this browser cannot play is converted on this device, which can take as long as the video does. A link is fetched by this site's server, which keeps its copy for a day.</p>
   <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
   <div class="views">
     <figure><div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div><figcaption id="about">Camera</figcaption></figure>
@@ -419,16 +419,30 @@ function plays(address) {
   });
 }
 
-// The server's copy of a video, in the one form every browser plays: of a file this browser cannot play, or of
-// the video at a link, which a page may not read from another site. `from` is the file, or { link }. Says how far
-// the work is; the answer is the copy's address here.
-function copied(from) {
+// A copy of a video file this browser cannot play, made on this device by the converter (convert.js), a worker
+// started for the file. how: 'repackaged', the pictures as they are in a kind of file the browser reads, or
+// 'converted', the pictures decoded and encoded again. The copy as a Blob; none when the pictures cannot be
+// repackaged.
+function remade(converter, file, how) {
   return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest(), file = from instanceof Blob;
+    converter.onmessage = ({ data }) => {
+      if (data.say || data.show) status(data.say || data.show);
+      else if (data.failed) reject(Object.assign(new Error(data.failed), { detail: data.detail }));
+      else resolve(data.video);
+    };
+    converter.onerror = (event) => reject(new Error(event.message || 'the converter stopped'));
+    converter.postMessage({ base: location.href.split('?')[0], file, how });
+  });
+}
+
+// The server's copy of the video at a link, which a page may not read from another site, in the one form every
+// browser plays. Says how far the work is; the answer is the copy's address here.
+function fetched(from) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
     let read = 0;
     request.open('POST', 'video');
-    request.setRequestHeader('Content-Type', file ? 'application/octet-stream' : 'application/json');
-    request.upload.onprogress = (event) => { if (file) status(`Sending the video to the server… ${Math.round(100 * event.loaded / event.total)}%`); };
+    request.setRequestHeader('Content-Type', 'application/json');
     request.onprogress = () => {
       const rows = request.responseText.slice(read).split('\n');
       read = request.responseText.length - rows.pop().length;  // The last piece is a row still arriving.
@@ -441,7 +455,7 @@ function copied(from) {
     };
     request.onload = () => reject(new Error('the server stopped before the video was ready'));
     request.onerror = () => reject(new Error('the server could not be reached'));
-    request.send(file ? from : JSON.stringify(from));
+    request.send(JSON.stringify(from));
   });
 }
 
@@ -456,13 +470,27 @@ async function openVideo(from) {
   picture.muted = true;  // No sound is played or used.
   try {
     status('Opening the video…');
-    const local = file ? URL.createObjectURL(from) : '';
-    if (!file || !await plays(local)) {
-      // What the browser said of a file it would not play: a fixed phrase of its own.
-      const cause = !file ? 'link' : picture.error ? String(picture.error.message || picture.error.code).slice(0, 120) : picture.videoWidth ? 'no length' : 'no picture';
-      URL.revokeObjectURL(local);
-      if (!await plays(await copied(from))) throw new Error('this browser cannot play the copy');
-      report({ copied: file ? 'file' : 'link', cause, megabytes: file ? Math.round(from.size / 1e6) : null, copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
+    if (!file) {
+      if (!await plays(await fetched(from))) throw new Error('this browser cannot play the copy');
+      report({ copied: 'link', cause: 'link', megabytes: null, copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
+    } else if (!await plays(URL.createObjectURL(from))) {
+      // What the browser said of the file it would not play: a fixed phrase of its own.
+      const cause = picture.error ? String(picture.error.message || picture.error.code).slice(0, 120) : picture.videoWidth ? 'no length' : 'no picture';
+      const converter = new Worker('convert.js');
+      let how = 'repackaged';
+      try {
+        // The quick way first; when it does not apply, or the browser cannot play its result either, the long one.
+        for (;;) {
+          URL.revokeObjectURL(picture.src);
+          const copy = await remade(converter, from, how);
+          if (copy && await plays(URL.createObjectURL(copy))) break;
+          if (how === 'converted') throw new Error('this browser cannot play the video even converted');
+          how = 'converted';
+        }
+      } finally {
+        converter.terminate();
+      }
+      report({ copied: how, cause, megabytes: Math.round(from.size / 1e6), copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
     }
   } catch (error) {
     use('video');

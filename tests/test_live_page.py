@@ -108,6 +108,34 @@ def test_a_cameras_face_that_fills_the_picture_is_looked_for_in_all_of_it(tmp_pa
     assert got['shown'] == ['picture'] * 3
 
 
+# The converter's choice of ffmpeg arguments, from what ffprobe says of a file's pictures.
+RECIPES = """
+  globalThis.importScripts = () => {};
+  vm.runInThisContext(fs.readFileSync(given.page + '/convert.js', 'utf8'), { filename: 'convert.js' });
+  return given.abouts.map((about) => { const made = recipe(about, given.how, 'in'); return made && { kind: made.kind, args: made.args.join(' ') }; });
+"""
+
+
+def test_pictures_a_browser_may_decode_are_repackaged_as_they_are(tmp_path):
+    abouts = [{'codec_name': 'h264', 'field_order': 'progressive'}, {'codec_name': 'h264'}, {'codec_name': 'hevc', 'field_order': 'progressive'},
+              {'codec_name': 'vp8', 'field_order': 'progressive'}, {'codec_name': 'h264', 'field_order': 'tt'}, {'codec_name': 'mpeg4'}, {'codec_name': 'wmv3', 'field_order': 'progressive'}]
+    plain, unknown, apple, webm, halves, old, older = in_page(RECIPES, {'page': str(PAGE), 'how': 'repackaged', 'abouts': abouts}, tmp_path)
+    assert plain == unknown == {'kind': 'mp4', 'args': '-nostdin -i in -map 0:V:0 -an -sn -dn -c copy -movflags +faststart -f mp4 -y out.mp4'}
+    assert apple['kind'] == 'mp4' and '-c copy -tag:v hvc1' in apple['args']
+    assert webm == {'kind': 'webm', 'args': '-nostdin -i in -map 0:V:0 -an -sn -dn -c copy -f webm -y out.webm'}
+    # Half-frames must be joined, and what no browser decodes must be decoded here: neither can stay as it is.
+    assert halves is None and old is None and older is None
+
+
+def test_converted_pictures_are_h264_without_sound_and_high_range_is_brought_down(tmp_path):
+    abouts = [{'codec_name': 'mpeg4'}, {'codec_name': 'hevc', 'color_transfer': 'arib-std-b67'}, {'codec_name': 'hevc', 'color_transfer': 'smpte2084'}, {'codec_name': 'h264', 'color_transfer': 'bt709', 'field_order': 'tt'}]
+    plain, hlg, pq, halves = in_page(RECIPES, {'page': str(PAGE), 'how': 'converted', 'abouts': abouts}, tmp_path)
+    for made in (plain, hlg, pq, halves):
+        assert made['kind'] == 'mp4' and ' -an ' in made['args'] and made['args'].endswith('-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -movflags +faststart -f mp4 -y out.mp4')
+    assert ' -vf bwdif=mode=send_frame:deint=interlaced,fps=25,scale=' in plain['args'] and plain['args'] == halves['args']
+    assert ' -vf zscale=t=linear' in hlg['args'] and 'tonemap=mobius' in hlg['args'] and hlg['args'] == pq['args']
+
+
 # The reader on a made-up model whose CTC head says, for each frame, the piece written into the frame itself
 # (0 is blank), whatever surrounds it. So what the reader should say is known, however the frames arrive.
 PIECES = ['<blank>', '<unk>', '\u2581go', 'ing', '\u2581to', '\u2581the', '\u2581shop', 's']
