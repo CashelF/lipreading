@@ -236,7 +236,17 @@ Measured 2026-11-28 on an Android phone (Chrome 158, 8 cores, a Qualcomm Adreno 
 | 5 | 2,841 ms | 1,096 ms | 1,447 ms | 298 ms |
 | 6 | 2,998 ms | 1,142 ms | 1,515 ms | 341 ms |
 
-Measured 2026-11-30 on the same phone, with the model in a worker, both output checks passing and landmarks on every frame, which is how the page ran them that day:
+Measured 2026-11-30 on the same phone with the 48×48 export, the model in a worker, both output checks passing, and face tracking as the page runs it now (every frame handled, a fix on every third):
+
+| | Whole model | Front end | Encoder | Decoder | Face tracking |
+| --- | --- | --- | --- | --- | --- |
+| The model alone | 643 ms | 221 ms | 386 ms | 36 ms | — |
+| With face tracking beside it | 661 ms | 223 ms | 405 ms | 33 ms | 24.2 frames and 8.1 fixes a second, 70 ms a fix |
+
+- **Both keep up on that phone with the 48×48 export,** with a third of the time to spare. Face tracking costs the model 18 ms.
+- Two earlier attempts that day stopped during the download or the load and left one progress row each; the page has since asked the phone to stay awake and reports how far it got.
+
+Measured the same day with the 64×64 export, with landmarks on every frame, which is how the page ran them then:
 
 | | Whole model | Front end | Encoder | Decoder | Face landmarks |
 | --- | --- | --- | --- | --- | --- |
@@ -244,7 +254,7 @@ Measured 2026-11-30 on the same phone, with the model in a worker, both output c
 | With landmarks on every frame beside it | 919 ms | 409 ms | 477 ms | 33 ms | 16 a second, 62 ms each |
 
 - **The model keeps up even then:** 0.92 s per second of video with face tracking taking all the time it can get.
-- **Landmarks on every frame do not, with or without the model:** one fix takes 34 ms on that phone with the model idle, so 25 a second is at its limit alone and falls to 16 beside the model. The page now asks for what an app needs instead, a fix on every third frame; that is not measured on the phone yet.
+- **Landmarks on every frame do not, with or without the model:** one fix takes 34 ms on that phone with the model idle, so 25 a second is at its limit alone and falls to 16 beside the model. The page now asks for what an app needs instead, a fix on every third frame; with the 64×64 export that is not measured on the phone.
 - **The decoder** went from about 70 ms to 40 ms with its work on the clip done once.
 - **The browser offers no WebNN,** so a web page cannot reach that phone's neural processor.
 
