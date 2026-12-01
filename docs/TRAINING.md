@@ -344,7 +344,7 @@ A browser plays few kinds of video (in Chrome on Windows or Linux: H.264, VP8, V
 
 The copy is made to look as the original would in a player: a rotated phone video is turned upright, a camcorder's interlaced frames are joined, pixels that are not square are made square, and high-dynamic-range video (HLG or PQ, what newer phones record) is brought to ordinary brightness first. Without that last step its greys come out flat; with it, an ordinary clip converted to HLG and to PQ and copied back matches the clip itself (42.6 and 42.9 dB in colour, where a plain H.265 re-encoding of it gets 44.2 dB).
 
-Cashel's first try of the video mode, 2026-12-01 in Chrome 158 on Windows: an MP4 was refused twice with "this browser cannot play that file". The page did not record the browser's reason then; it does now (`cause` in the result file).
+Cashel's first try of the video mode, 2026-12-01 in Chrome 158 on Windows: an MP4 was refused twice with "this browser cannot play that file". The page did not record the browser's reason then; it does now (`cause` in the result file). His next try that afternoon gave it: `DEMUXER_ERROR_COULD_NOT_OPEN`, so Chrome could not open the file at all, where an H.265 file would have loaded without a picture. The server's copy of that 63 MB, 61-second file took 16 s.
 
 Checked 2026-12-01 with a 24-second part of a public-domain talking-head video (a 1985 presidential radio address from Wikimedia Commons), re-encoded into each kind:
 
@@ -362,6 +362,7 @@ Checked 2026-12-01 with a 24-second part of a public-domain talking-head video (
 - **A cut to black** in the middle of a reading stops it a second later with "Lost the face"; dragged on to the next shot, its face is marked and read to the end.
 - **A video that opens on black** says there is no face; dragged to the person, the face is marked.
 - **A WebM without its length** goes through the server and can then be moved through.
+- **The copy of Cashel's own video** (61 s, many shots; counts only were taken, no picture or word): the hosted page marks faces at 10 of 13 moments along the bar, none to four of them, and a face picked at 0:05 is read until it leaves at 0:10.
 - **A phone-sized screen with touch** (360 wide, emulated): the bar is 262 pixels wide and follows a finger; a tap on a face reads it and a tap on it again stops.
 - **Not checked:** a real phone, and Safari.
 
