@@ -30,6 +30,7 @@ th { color: var(--ink2); font-weight: 500; }
   <p id="verdict"></p>
   <table id="numbers" hidden><tr><th>Step</th><th>Result</th></tr></table>
 </main>
+<script src="mouth.js"></script>
 <script>
 const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
 const say = (text) => { document.getElementById('status').textContent = text; report({ progress: text }); };
@@ -60,11 +61,7 @@ const named = (beside) => (beside ? 'With face tracking beside it' : 'The model 
 // 25 times a second even with nothing beside it. The picture is a stock portrait, shifted a little every frame.
 async function faceTracker() {
   const base = new URL('ort/', location.href).href;
-  const vision = await import(`${base}vision_bundle.mjs`);
-  const files = await vision.FilesetResolver.forVisionTasks(base.slice(0, -1));
-  const make = (delegate) => vision.FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: `${base}face_landmarker.task`, delegate }, runningMode: 'VIDEO', numFaces: 1 });
-  let delegate = 'GPU', tracker;
-  try { tracker = await make('GPU'); } catch (error) { delegate = 'CPU'; tracker = await make('CPU'); }
+  const { tracker, delegate } = await faceLandmarker(base);  // mouth.js
   const portrait = new Image();
   portrait.src = `${base}portrait.jpg`;
   await portrait.decode();

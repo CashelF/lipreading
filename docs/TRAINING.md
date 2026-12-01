@@ -42,6 +42,7 @@ The steps, each a script in `training/`:
 4. **Stage 2** (`train.py --init`, optional): everything behind the front end is trained together, starting from stage 1, to give what FLARE's whole encoder gave while still reading text. With `--keep-layers` it does so with fewer encoder layers. It has not paid off yet ([results](#results-so-far)), so the phone model below skips it.
 5. **Export** (`export.py`): the files a browser runs, with 8-bit weights, and their word error rate.
 6. **Phone test** (`phone_test/`): a page that times the exported model in a phone's browser.
+7. **Live page** (`phone_test/live.html`): reads lips from the camera with the exported model, all in the browser.
 
 **What did not work** (2026-11-27 and 28; logs in `data/train/archive/`): training on text alone, with or without audio targets (dev WER never under 100% in 2,800 video-hours); a small encoder trained from scratch to copy FLARE's output (40M model, best dev WER 74%); FLARE's first six layers frozen with a Conformer above them (146M, best 67%); six layers picked evenly from the 18 and trained from FLARE's weights; a per-layer target for each kept layer in stage 2 (no better than the final output alone); training all 18 layers in stage 2 (after its 2,400 video-hours, 29.7% dev WER and 29.7% on the 600 held-out clips, against stage 1's 28.8% and 28.9%); a text side twice as wide in stage 1 (`--dim 512`, 100M parameters in place of 26M: 28.2% dev and 28.5% held-out, a gain inside the noise for 74M more parameters); switching off the least useful hidden units of every FLARE layer (a quarter of them takes dev WER from 30.4% to 40.5% before any retraining, half to 68%); running FLARE's upper layers on every other frame (the top three alone take it from 29.7% to 39.3%); re-ranking the model's 20 best candidate sentences with a small language model (SmolLM2 135M and 360M, GPT-2, DistilGPT-2: 28.6–28.9% on 600 held-out clips against 28.8% without, because the right sentence is rarely among the candidates). The two from-scratch encoder runs also collapsed after about 88,000 steps at a learning rate of 4e-4 or more: their losses jumped back to the untrained level.
 
@@ -190,7 +191,8 @@ The export packages live in a folder of their own: the app runs from the model e
 - **`export.json`:** sizes and, with `--shards`, held-out WER through PyTorch, the float graphs and the 8-bit graphs. Measured for the model above with `--limit 600`: 31.3%, 31.3% and 32.0%.
 - **`check.bin`:** a made-up clip, the states the 8-bit graphs give for it, and the decoder's scores for a fixed start of a sentence, so a browser can check that it computes the same from the first graph to the last.
 - **Loading it:** the 8-bit files are already optimized and in ONNX Runtime's own format, so create each session with `graphOptimizationLevel: 'disabled'` and nothing else. Do not add the session entries `use_ort_model_bytes_directly` and `use_ort_model_bytes_for_initializers`: the browser build frees the file's bytes after loading, and the encoder then computes from freed memory. It raises nothing, takes the same time and gives wrong output (it matched the reference at 0.02 where the right loading matches at 0.998). This guide recommended those entries from 2026-11-28 morning until that evening, and the 0.7 GB of memory reported with them was wrong: the model needs about 1.1 GB, 1.3 GB while loading.
-- **Left to the app:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the search over candidate sentences is `LipReader.search`, to be written again in the page.
+- **`pieces.json`:** the vocabulary's word pieces by id. A page joins an utterance's pieces, turns every `▁` into a space and trims.
+- **Left to the page:** the front end takes frames already cut to the centre 88×88 of the mouth crop, resized to its frame size and normalized (`training.data.prepare`, `training.model.shrink`), and the search over candidate sentences is `LipReader.search`. The [live page](#live-page) does both in JavaScript.
 
 Measured 2026-11-29 in Chrome 154 on this machine (ONNX Runtime Web 1.29.0, WebAssembly, the model in a worker), for the 64×64 export loaded as above: front end, encoder, and the decoder keeping 3 candidates, per second of video. The phone model, reading 48×48 frames, takes about 100 ms on four threads.
 
@@ -221,7 +223,7 @@ systemd-run --user --unit=lipreading-phone-test --property=WorkingDirectory="$PW
 tailscale serve --bg --https=8453 http://127.0.0.1:8471
 ```
 
-Open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. It runs the model in a worker on four CPU threads, as an app would, and takes two turns, reloading itself in between:
+The server has two pages: the speed test here and the [live page](#live-page) at `/live`. For the speed test, open `https://<machine's Tailscale name>:8453` on a phone in the tailnet and press Start. The page downloads the exported model once and keeps it in the browser's storage. It runs the model in a worker on four CPU threads, as an app would, and takes two turns, reloading itself in between:
 
 1. **The model alone.** It first checks its output against the export's `check.bin`, the encoder's states and the decoder's scores, and stops if either does not match, then reads four seconds of made-up video and times the front end, the encoder and the decoder keeping 3 candidates.
 2. **The model with face tracking beside it.** On the page's own thread and the GPU, a 640×480 picture of a stock portrait is drawn 25 times a second, as an app grabs each camera frame and cuts the mouth out of it, and on every third frame MediaPipe's face landmarks find where the mouth is. Meanwhile the same timing repeats. It reports the frames and the fixes a second that face tracking reached by itself and during the model's work.
@@ -277,3 +279,27 @@ systemd-run --user --unit=lipreading-chrome-test --property=MemoryMax=8G --prope
 ```
 
 Without `--password-store=basic` Chrome waits three minutes on this machine before it loads the page.
+
+## Live page
+
+`https://<machine's Tailscale name>:8453/live`, from the phone test's server. One button turns on the camera and loads the model (the same download and output checks as the speed test); then press Start, say a sentence facing the camera, and press Stop. The words appear as a draft while the camera is on and move to the list below at Stop. The camera picture, the mouth frames and the words stay in the browser, and no sound is captured. The page posts numbers only: pass times, frame and fix rates, the browser's name.
+
+- **Camera to mouth frames (`mouth.js`),** on the page's thread. It does what `backend/preprocessing.py` does, with MediaPipe's face landmarks in place of FAN: on every third camera frame the eye corners and the point under the nose, averaged over the last four fixes, set the turn, scale and shift onto the average face; every frame is drawn through that onto the 88×88 square around the mouth, made grey, shrunk to the model's frame size the way `training.model.shrink` does, and normalized. The square is shown on the page as "What the model reads". The app averages landmarks over the next 12 frames; a live page cannot see ahead, so it averages the last 12.
+- **25 frames a second.** A camera frame fills every place on the model's 25-a-second grid that has come due since the frame before: a 30-a-second camera loses one frame in six and a slower one repeats frames.
+- **Mouth frames to words (`reading.js`, in the worker `live.js`).** Each pass reads the whole utterance so far: the front end runs only on frames it has not settled (it sees two frames either side of each), the encoder on all of them, then `LipReader.search` in JavaScript, keeping 3 candidates and rescoring them with the CTC head. A pass starts when the one before ends, with the frames that arrived meanwhile, so the draft falls further behind as the utterance grows. An utterance ends at Stop or at 16 seconds, the longest the model learned from; the page then starts the next one.
+- **Nothing checks that anyone is speaking.** The app's speech gate is not in the page: while Start is on, a still mouth gets words too.
+
+Checked 2026-11-30:
+
+- **`reading.js` against the Python pipeline,** on the first 109 held-out clips, in ONNX Runtime Web under Node: 37.3% of words wrong where the native runtime with `LipReader.search` keeping 3 gets 37.0%, and 37.5% when the frames arrive 15 at a time as they do live.
+- **`mouth.js` against the app's crops,** on the eight local example recordings (`data/speaking-examples`), the same pictures through both: the page's frames are within 0.6% of the app's scale and half a pixel (of 48) of its position, and match them at 0.98 to 0.99 for speech and stillness, 0.92 to 0.94 when the head moves. The model's words from the two differ by 30% on the four speech recordings. That is the model, not the crop: moving the app's own frames a third of a pixel changes 25% to 32% of its words there, and feeding it the same frames in parts changes 19%. Those recordings have no reference text, so none of this is an accuracy.
+- **The page itself,** in headless Chrome 154 on this machine with one of those recordings as the camera and four threads: both output checks pass, a pass over 7 seconds of video takes 0.5 s (33 to 39 drafts in 7 seconds) and the final words come 0.5 to 1 s after Stop.
+- **Not measured on a phone.** From the [phone test](#phone-test)'s times a pass there should take about 0.56 s per second of the utterance so far (the encoder and decoder on all of it, the front end on what is new): the draft of a 5-second sentence about 3 s behind.
+
+`tests/test_live_page.py` holds the page's frame shrinking, alignment, CTC score and search to the Python they copy; it needs Node. To run the page without a camera, give Chrome a `.y4m` file as one (add `--remote-debugging-port` to press its buttons):
+
+```bash
+google-chrome --headless=new --password-store=basic --use-mock-keychain --user-data-dir="$(mktemp -d)" \
+  --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --use-file-for-fake-video-capture=clip.y4m \
+  http://127.0.0.1:8471/live
+```

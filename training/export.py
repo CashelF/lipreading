@@ -243,6 +243,7 @@ def main():
     from training.evaluate import load
 
     from training.data import ClipBatches, prepare
+    from training.text import Vocabulary
 
     model = load(args.checkpoint, torch.device('cpu'), args.frontend)
     calibration = []
@@ -253,6 +254,10 @@ def main():
             calibration += [small[index:index + 1, :frames[index]].numpy() for index in range(len(frames))]
             if len(calibration) >= 64 * (args.calibration.index(shard) + 1) // len(args.calibration):
                 break
+    # The word pieces by id, for a page to turn the decoder's ids into text.
+    vocabulary = Vocabulary(args.vocabulary)
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / 'pieces.json').write_text(json.dumps(vocabulary.piece_texts()))
     report = {'checkpoint': args.checkpoint.name, 'resolution': model.resolution, 'calibration_clips': len(calibration),
               'check_frames': CHECK_FRAMES, 'state_width': model.dim, 'check_tokens': [model.sos_eos, *CHECK_TOKENS],
               'parameters_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 1),
@@ -261,12 +266,10 @@ def main():
         from torch.utils.data import DataLoader
 
         from backend.word_errors import bootstrap_interval, corpus_wer, score
-        from training.text import Vocabulary
 
         # The search runs on the GPU: Torch's CPU CTC loss is not safe with several threads (docs/TRAINING.md).
         device = torch.device('cuda')
         model = model.to(device)
-        vocabulary = Vocabulary(args.vocabulary)
         # Each pair is a front end and the encoder that reads it.
         encoders = {'float': (session(args.output / 'frontend.onnx'), session(args.output / 'encoder.onnx')),
                     'int8': (session(args.output / 'frontend-int8.ort'), session(args.output / 'encoder-int8.ort'))}

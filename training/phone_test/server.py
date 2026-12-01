@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Serve the browser speed test for an exported model and record what each device reports.
+"""Serve the two browser pages for an exported model and record what each device reports.
 
     python3 training/phone_test/server.py --model data/train/exports/<name> --runtime data/train/ort-web
 
-The page downloads the exported files, runs them in the browser on made-up video and posts its
-timings back; they are appended to ``phone-results.jsonl`` in the model folder: numbers and the
-browser's name, nothing else. ``--runtime`` holds three files of onnxruntime-web (docs/TRAINING.md).
-It listens on localhost only. A phone needs HTTPS, which Tailscale gives the tailnet:
-``tailscale serve --bg --https=8453 http://127.0.0.1:8471``.
+``/`` is the speed test: it downloads the exported files and times them in the browser on made-up
+video. ``/live`` reads lips from the device's camera with them; the picture and the words stay in
+the browser. Both post numbers back, which are appended to ``phone-results.jsonl`` in the model
+folder: timings and the browser's name, nothing else. ``--runtime`` holds the files of
+onnxruntime-web and MediaPipe (docs/TRAINING.md). It listens on localhost only. A phone needs
+HTTPS, which Tailscale gives the tailnet: ``tailscale serve --bg --https=8453 http://127.0.0.1:8471``.
 """
 import argparse
 import json
@@ -16,6 +17,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# The two pages, the worker each runs the model in (model.js, live.js) and what those share.
+PAGES = {'': 'index.html', 'index.html': 'index.html', 'live': 'live.html', 'model.js': 'model.js', 'live.js': 'live.js',
+         'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
 
 
 def handler(model: Path, runtime: Path):
@@ -24,10 +28,8 @@ def handler(model: Path, runtime: Path):
     class Handler(SimpleHTTPRequestHandler):
         def translate_path(self, path):
             parts = path.split('?')[0].strip('/').split('/')
-            if parts in ([''], ['index.html']):
-                return str(HERE / 'index.html')
-            if parts == ['model.js']:  # The worker the page runs the model in.
-                return str(HERE / 'model.js')
+            if len(parts) == 1 and parts[0] in PAGES:
+                return str(HERE / PAGES[parts[0]])
             # One file name inside one of the two folders; anything else is not found.
             if len(parts) == 2 and parts[0] in folders and parts[1] not in ('', '.', '..'):
                 return str(folders[parts[0]] / parts[1])
