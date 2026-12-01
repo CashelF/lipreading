@@ -35,8 +35,8 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     assert b'Lipreader speed test' in page.read()
     assert b'Lipreader live test' in urllib.request.urlopen(address + '/live').read()
     # Each worker, and everything a page or a worker loads from here.
-    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'loader.js', 'reading.js', 'mouth.js')}
-    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js'])):
+    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js')}
+    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js']), ('convert.js', ['loader.js'])):
         assert re.search(r'importScripts\(([^)]*)\)', scripts[worker]).group(1).replace("'", '').split(', ') == needs
     for either, needs in (('/', ['mouth.js']), ('/live', [])):
         html = urllib.request.urlopen(address + either).read().decode()
@@ -74,23 +74,30 @@ def test_records_each_report_and_rejects_what_is_not_json(served):
     assert len((model / 'phone-results.jsonl').read_text().splitlines()) == 2
 
 
-# A browser plays few kinds of video, so /video makes a copy every browser plays: of a file, or of the video at a link.
-needs_ffmpeg = pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe')), reason='needs ffmpeg and ffprobe')
+# A page may not read a video from another site, so /video makes a copy of the video at a link, in the one form
+# every browser plays. A video file is never sent here: the page converts it on the device.
+needs_tools = pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe') and shutil.which('yt-dlp')), reason='needs ffmpeg, ffprobe and yt-dlp')
 
 
 @pytest.fixture
-def clip(tmp_path):
-    """Two seconds of a kind no browser plays: MPEG-4 in AVI, 30 frames a second, an odd width, wide pixels, with sound."""
-    path = tmp_path / 'clip.avi'
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=101x76:rate=30:duration=2', '-f', 'lavfi', '-i', 'sine=duration=2',
-                    '-vf', 'setsar=2', '-c:v', 'mpeg4', '-c:a', 'mp2', str(path)], check=True)
-    return path
+def elsewhere(tmp_path):
+    """Another site: its address, and the folder whose files it serves."""
+    folder = tmp_path / 'elsewhere'
+    folder.mkdir()
+    site = ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(folder)))
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{site.server_port}', folder
+    site.shutdown()
 
 
-def ask(address, body, kind):
+def ask(address, body, kind='application/json'):
     """What /video answers: its lines, in order."""
     answer = urllib.request.urlopen(urllib.request.Request(address + '/video', data=body, headers={'Content-Type': kind}, method='POST'))
     return [json.loads(line) for line in answer.read().decode().splitlines()]
+
+
+def link(to):
+    return json.dumps({'link': to}).encode()
 
 
 def facts(path):
@@ -99,13 +106,17 @@ def facts(path):
     return json.loads(asked.stdout)['streams']
 
 
-@needs_ffmpeg
-def test_makes_a_copy_every_browser_plays_and_serves_parts_of_it(served, clip, tmp_path):
+@needs_tools
+def test_copies_the_video_at_a_link_and_serves_parts_of_the_copy(served, elsewhere, tmp_path):
     address, _ = served
-    *said, last = ask(address, clip.read_bytes(), 'application/octet-stream')
-    assert said and all(set(row) == {'say'} and row['say'].startswith('Converting the video') for row in said)
+    site, folder = elsewhere
+    # Two seconds of a kind no browser plays: MPEG-4 in AVI, 30 frames a second, an odd width, wide pixels, with sound.
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=101x76:rate=30:duration=2', '-f', 'lavfi', '-i', 'sine=duration=2',
+                    '-vf', 'setsar=2', '-c:v', 'mpeg4', '-c:a', 'mp2', str(folder / 'clip.avi')], check=True)
+    *said, last = ask(address, link(f'{site}/clip.avi'))
+    assert said[0] == {'say': 'Fetching the video…'} and all(set(row) == {'say'} for row in said)
     assert re.fullmatch(r'video/[0-9a-f]{32}\.mp4', last['video'])
-    # Only the copy is kept: not the file that was sent.
+    # Only the copy is kept: not what was downloaded.
     assert [path.name for path in (tmp_path / 'videos').iterdir()] == [last['video'].split('/')[1]]
     whole = urllib.request.urlopen(f'{address}/{last["video"]}').read()
     (tmp_path / 'copy.mp4').write_bytes(whole)
@@ -122,44 +133,37 @@ def test_makes_a_copy_every_browser_plays_and_serves_parts_of_it(served, clip, t
     assert error.value.code == 416
 
 
-@needs_ffmpeg
-def test_a_large_video_is_copied_no_larger_than_the_page_works_at(served, tmp_path):
+@needs_tools
+def test_a_large_video_is_copied_no_larger_than_the_page_works_at(served, elsewhere, tmp_path):
     address, _ = served
-    big = tmp_path / 'big.mkv'
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1080x1920:rate=25:duration=0.4', '-c:v', 'libx264', '-preset', 'ultrafast', str(big)], check=True)
-    last = ask(address, big.read_bytes(), 'application/octet-stream')[-1]
+    site, folder = elsewhere
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1080x1920:rate=25:duration=0.4', '-c:v', 'libx264', '-preset', 'ultrafast', str(folder / 'big.mkv')], check=True)
+    last = ask(address, link(f'{site}/big.mkv'))[-1]
     (picture,) = facts(tmp_path / 'videos' / last['video'].split('/')[1])
     assert (picture['width'], picture['height']) == (720, 1280)
 
 
-@needs_ffmpeg
 @pytest.mark.skipif(not shutil.which('yt-dlp'), reason='needs yt-dlp')
-def test_copies_the_video_at_a_link(served, clip, tmp_path):
+def test_says_when_a_link_leads_to_no_video(served, elsewhere, tmp_path):
     address, _ = served
-    elsewhere = ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(clip.parent)))
-    threading.Thread(target=elsewhere.serve_forever, daemon=True).start()
-    try:
-        *said, last = ask(address, json.dumps({'link': f'http://127.0.0.1:{elsewhere.server_port}/clip.avi'}).encode(), 'application/json')
-        gone = ask(address, json.dumps({'link': f'http://127.0.0.1:{elsewhere.server_port}/nothing.avi'}).encode(), 'application/json')[-1]
-    finally:
-        elsewhere.shutdown()
-    assert said[0] == {'say': 'Fetching the video…'} and 'video' in last
-    assert [stream['codec_name'] for stream in facts(tmp_path / 'videos' / last['video'].split('/')[1])] == ['h264']
+    gone = ask(address, link(f'{elsewhere[0]}/nothing.avi'))[-1]
     assert gone['failed'] == 'the link could not be fetched' and gone['detail']
-
-
-@pytest.mark.parametrize('body,kind,reason', [
-    (b'not a video at all', 'application/octet-stream', 'no video could be read from it'),
-    (b'{"link": "file:///etc/passwd"}', 'application/json', 'that is not a link'),
-    (b'{"link": "https://example.com/a b"}', 'application/json', 'that is not a link'),
-    (b'{"address": "https://example.com/a.mp4"}', 'application/json', 'that is not a link'),
-    (b'not json', 'application/json', 'that is not a link')])
-def test_says_why_no_copy_can_be_made(served, tmp_path, body, kind, reason):
-    if kind == 'application/octet-stream' and not shutil.which('ffprobe'):
-        pytest.skip('needs ffprobe')
-    address, _ = served
-    assert ask(address, body, kind)[-1]['failed'] == reason
     assert list((tmp_path / 'videos').iterdir()) == []
+
+
+@pytest.mark.parametrize('body', [b'{"link": "file:///etc/passwd"}', b'{"link": "https://example.com/a b"}', b'{"address": "https://example.com/a.mp4"}', b'not json'])
+def test_takes_nothing_but_a_link(served, tmp_path, body):
+    address, _ = served
+    assert ask(address, body)[-1]['failed'] == 'that is not a link'
+    assert list((tmp_path / 'videos').iterdir()) == []
+
+
+def test_takes_no_video_file(served, tmp_path):
+    address, _ = served
+    with pytest.raises(urllib.error.HTTPError) as error:
+        ask(address, bytes(5001), 'application/octet-stream')
+    assert error.value.code == 413
+    assert not (tmp_path / 'videos').exists() or list((tmp_path / 'videos').iterdir()) == []
 
 
 def test_copies_are_kept_for_a_day(served, tmp_path):
@@ -170,6 +174,6 @@ def test_copies_are_kept_for_a_day(served, tmp_path):
     for path, hours in ((old, 25), (recent, 23)):
         path.write_bytes(b'a copy')
         os.utime(path, (time.time() - hours * 3600,) * 2)
-    ask(address, b'{"link": "not one"}', 'application/json')
+    ask(address, b'{"link": "not one"}')
     assert [path.name for path in videos.iterdir()] == [recent.name]
     assert urllib.request.urlopen(f'{address}/video/{recent.name}').read() == b'a copy'

@@ -9,9 +9,9 @@ reading is done in the browser. Both post numbers back, which are appended to ``
 in the model folder: timings and the browser's name, nothing else. ``--runtime`` holds the files of
 onnxruntime-web and MediaPipe (docs/TRAINING.md).
 
-A browser plays few kinds of video and may not read one from another site, so ``/video`` makes this
-server's own copy of a file the browser could not play, or of the video at a link, in the one form
-every browser plays. That needs ``ffmpeg``, ``ffprobe`` and, for links, ``yt-dlp`` on the PATH.
+A page may not read a video from another site, so ``/video`` makes this server's own copy of the video
+at a link, in the one form every browser plays. That needs ``ffmpeg``, ``ffprobe`` and ``yt-dlp`` on the
+PATH. A video file never comes here: one the browser cannot play is converted on the device (convert.js).
 
 It listens on localhost only. A phone needs HTTPS, which Tailscale gives the tailnet:
 ``tailscale serve --bg --https=8453 http://127.0.0.1:8471``.
@@ -28,9 +28,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # The two pages, the worker each runs the model in (model.js, live.js), the live page's face worker (eyes.js) and
-# what those load.
+# its converter of video files (convert.js), and what those load.
 PAGES = {'': 'index.html', 'index.html': 'index.html', 'live': 'live.html', 'model.js': 'model.js', 'live.js': 'live.js',
-         'eyes.js': 'eyes.js', 'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
+         'eyes.js': 'eyes.js', 'convert.js': 'convert.js', 'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
 
 # What every copy is: whole frames (a camcorder's half-frames joined), the model's 25 frames a second, square
 # pixels, video's usual range of grey, and no larger than the pictures the page hands its face tracking (1280 on
@@ -191,9 +191,15 @@ def handler(model: Path, runtime: Path, videos: Path):
             self.end_headers()
 
         def make_copy(self):
-            """The body is a video file, or as JSON ``{"link": ...}``. The answer is lines of JSON as the work goes:
-            ``{"say": ...}`` for the person to read, then ``{"video": <the copy's address>}`` or ``{"failed": <reason>,
-            "detail": ...}``. Neither the file nor the link is written to any log."""
+            """The body is JSON, ``{"link": ...}``. The answer is lines of JSON as the work goes: ``{"say": ...}`` for
+            the person to read, then ``{"video": <the copy's address>}`` or ``{"failed": <reason>, "detail": ...}``.
+            The link is not written to any log."""
+            length = int(self.headers.get('Content-Length', 0))
+            if length > 5000:  # No link is that long: a file, which this server does not take.
+                self.close_connection = True
+                self.send_error(413)
+                return
+            body = self.rfile.read(length)
             videos.mkdir(mode=0o700, exist_ok=True)
             for old in videos.glob('*.mp4'):
                 if time.time() - old.stat().st_mtime > 86400:
@@ -212,26 +218,15 @@ def handler(model: Path, runtime: Path, videos: Path):
 
             try:
                 with tempfile.TemporaryDirectory(dir=videos) as folder:
-                    # All of the request is read before any of the answer is sent: what passes requests on to here
-                    # (Tailscale) may stop sending a file once an answer has begun.
-                    left, source = int(self.headers.get('Content-Length', 0)), Path(folder) / 'source'
-                    with open(source, 'wb') as output:
-                        while left:
-                            received = self.rfile.read(min(left, 1 << 20))
-                            if not received:
-                                return
-                            left -= output.write(received)
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/x-ndjson')
                     self.end_headers()
                     try:
-                        if self.headers.get('Content-Type') == 'application/json':
-                            try:
-                                link = str(json.loads(source.read_bytes()[:5000])['link']).strip()
-                            except (ValueError, LookupError, TypeError):
-                                raise Refused('that is not a link') from None
-                            source = fetch(link, Path(folder), say)
-                        convert(source, videos / name, say)
+                        try:
+                            link = str(json.loads(body)['link']).strip()
+                        except (ValueError, LookupError, TypeError):
+                            raise Refused('that is not a link') from None
+                        convert(fetch(link, Path(folder), say), videos / name, say)
                         tell(video=f'video/{name}')
                     except Refused as refused:
                         tell(failed=refused.reason, detail=refused.detail)
