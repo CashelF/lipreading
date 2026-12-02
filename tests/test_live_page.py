@@ -22,11 +22,11 @@ PAGE = Path(__file__).resolve().parents[1] / 'training/phone_test'
 
 
 def in_page(script: str, given: dict, tmp_path):
-    """Run ``script`` in Node with the page's two libraries loaded and ``given`` in scope; what it returns, as JSON."""
+    """Run ``script`` in Node with the page's libraries loaded and ``given`` in scope; what it returns, as JSON."""
     (tmp_path / 'given.json').write_text(json.dumps(given))
     program = f"""
 const vm = require('node:vm'), fs = require('node:fs');
-for (const name of ['mouth.js', 'reading.js']) vm.runInThisContext(fs.readFileSync({json.dumps(str(PAGE))} + '/' + name, 'utf8'), {{ filename: name }});
+for (const name of ['mouth.js', 'person.js', 'reading.js']) vm.runInThisContext(fs.readFileSync({json.dumps(str(PAGE))} + '/' + name, 'utf8'), {{ filename: name }});
 const given = JSON.parse(fs.readFileSync({json.dumps(str(tmp_path / 'given.json'))}));
 (async () => {{ {script} }})().then((answer) => console.log(JSON.stringify(answer)));
 """
@@ -106,6 +106,133 @@ def test_a_cameras_face_that_fills_the_picture_is_looked_for_in_all_of_it(tmp_pa
     got = in_page(FOLLOW, {'picture': {'name': 'picture', 'width': 640, 'height': 480}, 'faces': [{'middle': [320, 240], 'wide': 250}], 'pick': None}, tmp_path)
     assert got['found'] == [True, True, True]
     assert got['shown'] == ['picture'] * 3
+
+
+# A picked person through a made-up video. Each picture: the faces in it, as [who, x, y], each 100 wide, and the
+# `level` of grey where the followed mouth is, which jumps when the scene is cut. A face's print is its owner's:
+# ann's and bob's have nothing in common; cat's is 0.4 like ann's, enough for one look to take her for ann and too
+# little for three; dee's is 0.5 like ann's, enough for three. The stand-in for the mouth follows a face as mouth.js
+# does, without MediaPipe.
+PERSON = """
+  const prints = { ann: [1, 0, 0], bob: [0, 1, 0], cat: [0.4, Math.sqrt(1 - 0.16), 0], odd: [0.2, 0, Math.sqrt(1 - 0.04)], dee: [0.5, Math.sqrt(1 - 0.25), 0] };
+  const face = ([who, x, y]) => ({ who, middle: [x, y], box: [x - 50, y - 50, x + 50, y + 50] });
+  globalThis.facesIn = (finder, picture) => picture.faces.map(face);
+  const mouth = {
+    follow(point) { Object.assign(this, { target: point, placed: null, box: null, missed: 0 }); },
+    far(one) { return Math.hypot(one.middle[0] - this.target[0], one.middle[1] - this.target[1]) > 100; },
+    find(picture) { return picture.faces.map(face).find((one) => !this.far(one)) || null; },
+    place(one) { Object.assign(this, { target: one.middle, box: one.box, placed: true, missed: 0 }); return true; },
+    miss() { this.missed += 1; return false; },
+    cut(picture) { return new Float32Array(4).fill(picture.level); },
+  };
+  let looks = 0;
+  const print = async (picture, one) => { looks += 1; return prints[one.who]; };
+  mouth.follow(given.pick.slice(1), true, 100);
+  const person = new Person(mouth, null, print, prints[given.pick[0]]);
+  // What the page does with the answers: frames wait until their face is sure, and are dropped when the following
+  // starts over or the person is away. For each picture: 'r' read, 'd' dropped, '.' no frame.
+  const fate = [];
+  let held = [];
+  for (const [index, picture] of given.pictures.entries()) {
+    const answer = { frame: null, found: null, fixMs: null, cutMs: 0 };
+    await person.see(picture, 0, answer);
+    if (answer.fresh || answer.away) { for (const one of held) fate[one] = 'd'; held = []; }
+    if (answer.frame) held.push(index); else fate[index] = '.';
+    if (answer.frame && answer.sure) { for (const one of held) fate[one] = 'r'; held = []; }
+  }
+  for (const one of held) fate[one] = '?';
+  return { fate: fate.join(''), looks, away: person.away };
+"""
+ANN, BOB, CAT = ['ann', 300, 200], ['bob', 300, 200], ['cat', 300, 200]
+
+
+def scene(faces, level, pictures):
+    return [{'faces': faces, 'level': level}] * pictures
+
+
+def followed(pictures, tmp_path):
+    return in_page(PERSON, {'pick': ANN, 'pictures': pictures}, tmp_path)
+
+
+def test_a_picked_person_is_read_from_the_first_picture_once_three_looks_agree(tmp_path):
+    got = followed(scene([ANN], 0, 30), tmp_path)
+    # Her frames wait for the looks at pictures 0, 3 and 6 and are then all read.
+    assert got['fate'] == 'r' * 30
+    assert got['looks'] == 3
+
+
+def test_a_cut_to_someone_else_in_her_place_reads_nothing_of_them_and_she_is_read_when_back(tmp_path):
+    got = followed(scene([ANN], 0, 20) + scene([BOB], 2, 20) + scene([ANN], 0, 20), tmp_path)
+    assert got['fate'][:40] == 'r' * 20 + '.' * 20
+    # Away, the picture's faces are looked at on every fifth picture: she is read from the first look that sees her.
+    assert got['fate'][40:].lstrip('.') == 'r' * len(got['fate'][40:].lstrip('.')) and len(got['fate'][40:].lstrip('.')) >= 16
+
+
+@pytest.mark.parametrize('first', [20, 21, 22])
+def test_a_cut_is_noticed_on_whichever_picture_it_falls(first, tmp_path):
+    # Fixes fall on every third picture, 21 among them: there the cut moves, and the frame cut as before still tells.
+    got = followed(scene([ANN], 0, first) + scene([BOB], 2, 20), tmp_path)
+    assert got['fate'] == 'r' * first + '.' * 20
+
+
+def test_a_face_that_jumps_between_two_fixes_must_show_whose_it_is(tmp_path):
+    # The grey where the mouth was stays the same, so only the fix tells: the face is 60 of its 100 pixels further on.
+    got = followed(scene([ANN], 0, 20) + scene([['ann', 360, 200]], 0, 20), tmp_path)
+    assert got['fate'] == 'r' * 40
+    assert got['looks'] == 6
+    got = followed(scene([ANN], 0, 20) + scene([['bob', 360, 200]], 0, 20), tmp_path)
+    assert got['fate'] == 'r' * 21 + '.' * 19
+
+
+def test_after_a_cut_she_is_found_elsewhere_in_the_picture_with_someone_else_where_she_was(tmp_path):
+    got = followed(scene([ANN], 0, 20) + scene([BOB, ['ann', 900, 300]], 2, 20), tmp_path)
+    assert got['fate'] == 'r' * 40
+
+
+def test_a_face_one_look_takes_for_hers_gets_three_and_none_of_it_is_read(tmp_path):
+    got = followed(scene([ANN], 0, 20) + scene([['cat', 900, 300]], 2, 20), tmp_path)
+    assert got['fate'][:20] == 'r' * 20
+    assert set(got['fate'][20:]) <= set('d.') and 'd' in got['fate'][20:]
+    assert got['away']
+
+
+def test_a_face_alike_enough_to_pass_is_not_hers_once_it_was_seen_beside_her(tmp_path):
+    # Dee by herself, after a cut, passes three looks and is read as ann: the model finds them that alike.
+    alone = followed(scene([ANN], 0, 20) + scene([['dee', 900, 300]], 2, 20), tmp_path)
+    assert alone['fate'] == 'r' * 40
+    # Seen in one picture with ann first, she is known to be someone else.
+    met = followed(scene([ANN, ['dee', 900, 300]], 0, 20) + scene([['dee', 900, 300]], 2, 20), tmp_path)
+    assert met['fate'] == 'r' * 20 + '.' * 20
+    assert met['away']
+
+
+def test_her_own_face_on_a_screen_beside_her_does_not_make_her_someone_else(tmp_path):
+    got = followed(scene([ANN, ['ann', 900, 300]], 0, 20) + scene([], 2, 10) + scene([ANN], 0, 20), tmp_path)
+    assert got['fate'][:20] == 'r' * 20 and got['fate'].endswith('r' * 14)
+
+
+def test_a_face_that_is_not_found_has_no_frames_until_it_is_found_again(tmp_path):
+    # No face is found, though the picture where the mouth was has not changed: she turned away, or was covered.
+    got = followed(scene([ANN], 0, 20) + scene([], 0, 20) + scene([ANN], 0, 20), tmp_path)
+    assert got['fate'][:21] == 'r' * 21 and set(got['fate'][22:40]) == {'.'}
+    # Back, she is read from the first look that sees her, at most five pictures on.
+    assert got['fate'][45:] == 'r' * 15 and not got['away']
+
+
+def test_someone_who_took_her_place_without_a_cut_is_found_out_within_three_seconds(tmp_path):
+    got = followed(scene([ANN], 0, 20) + scene([BOB], 0, 100), tmp_path)
+    read = len(got['fate'].rstrip('.d'))
+    assert got['fate'][:read] == 'r' * read and read - 20 <= 75
+    assert got['away']
+
+
+def test_one_round_of_looks_that_does_not_know_her_costs_no_frames(tmp_path):
+    # Followed without a cut, she shows a side of her face that her prints do not match, through the whole round of
+    # looks that falls two seconds after the first (pictures 54, 57 and 60). The round after it knows her again.
+    got = followed(scene([ANN], 0, 52) + scene([['odd', 300, 200]], 0, 11) + scene([ANN], 0, 40), tmp_path)
+    assert got['fate'] == 'r' * 103
+    assert got['looks'] == 9
+    assert not got['away']
 
 
 # The converter's choice of ffmpeg arguments, from what ffprobe says of a file's pictures.

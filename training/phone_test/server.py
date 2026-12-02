@@ -30,7 +30,8 @@ HERE = Path(__file__).resolve().parent
 # The two pages, the worker each runs the model in (model.js, live.js), the live page's face worker (eyes.js) and
 # its converter of video files (convert.js), and what those load.
 PAGES = {'': 'index.html', 'index.html': 'index.html', 'live': 'live.html', 'model.js': 'model.js', 'live.js': 'live.js',
-         'eyes.js': 'eyes.js', 'convert.js': 'convert.js', 'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js'}
+         'eyes.js': 'eyes.js', 'convert.js': 'convert.js', 'loader.js': 'loader.js', 'reading.js': 'reading.js', 'mouth.js': 'mouth.js',
+         'person.js': 'person.js'}
 
 # What every copy is: whole frames (a camcorder's half-frames joined), the model's 25 frames a second, square
 # pixels, video's usual range of grey, and no larger than the pictures the page hands its face tracking (1280 on

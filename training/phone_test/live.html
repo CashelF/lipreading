@@ -51,7 +51,7 @@ video { display: block; width: 100%; border-radius: 8px; background: #000; min-h
 <body>
 <main>
   <h1>Lipreader live test</h1>
-  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, drag the bar under it to any moment and click a face to read it from there; click another face whenever you want that one read. A file this browser cannot play is converted on this device, which can take as long as the video does. A link is fetched by this site's server, which keeps its copy for a day.</p>
+  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, drag the bar under it to any moment and click a face to read it from there: the page knows that face from then on (39 MB more, downloaded with the first video), waits while it is out of the picture and reads on when it is back. Click another face whenever you want that one read. A file this browser cannot play is converted on this device, which can take as long as the video does. A link is fetched by this site's server, which keeps its copy for a day.</p>
   <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
   <div class="views">
     <figure><div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div><figcaption id="about">Camera</figcaption></figure>
@@ -87,8 +87,11 @@ let reading = false;    // Between Start and Stop.
 let waiting = false;    // The model is at work on what was last sent.
 let ending = false;     // Reading stopped and the model has not been told yet.
 let finishing = false;  // Reading stopped and its last words are not in yet.
-let pending = [];       // Mouth frames not sent to the model yet.
+let pending = [];       // Mouth frames not sent to the model yet; a null where what was being said ends.
 let origin = 0, slots = 0;        // The model's 25 frames a second: when the reading began (ms) and how many it has.
+let streams = [];       // What the model reads as one stretch each, until it has finished them: { at, frames, over, last }.
+let owed = 0;           // Places of those 25 a second that no frame has filled since the last one: the face was not found.
+let unsure = [];        // Video: the eyes' answers whose frames wait until their face is known to be the one picked.
 let shown = 0, sent = 0, unseen = 0;  // Pictures shown; pictures sent to the eyes; those not answered yet.
 let inOrder = Promise.resolve();  // Pictures reach the eyes in the order they were shown.
 let held = false;       // The video waits for the eyes or the model to catch up.
@@ -96,6 +99,7 @@ let asked = null;       // Takes the eyes' answer to "which faces are in this pi
 let looking = false, lookAgain = false;  // That question is out; the picture has changed since it was put.
 let faces = [];         // Video: the faces to pick from, in the picture now at rest.
 let following = null;   // Video: the box the last fix found the face being read in.
+let away = false;       // Video: the face being read is out of the picture.
 let wanted = null;      // Video: a point clicked before the faces of the picture at rest were in, for the face there.
 let tally = null, stoppedAt = 0;
 let why = '';           // Video: what ended the last reading, said with the faces to pick from after it.
@@ -149,30 +153,48 @@ function shownPicture(now, meta) {
   unseen += 1;
   sent += 1;
   if (reading) tally.pictures += 1;
-  const taken = snapshot(), id = sent;
-  inOrder = inOrder.then(() => taken).then((bitmap) => eyes.postMessage({ picture: bitmap, id, slots: due, waiting: unseen }, [bitmap])).catch((error) => failed(problem(error)));
+  const taken = snapshot(), id = sent, time = mode === 'video' ? meta.mediaTime * 1000 : now;
+  inOrder = inOrder.then(() => taken).then((bitmap) => eyes.postMessage({ picture: bitmap, id, slots: due, time, waiting: unseen }, [bitmap])).catch((error) => failed(problem(error)));
 }
 picture.requestVideoFrameCallback(shownPicture);
 
-// The eyes' answer for one picture: the model's frame, or none while no face is found.
+// The eyes' answer for one picture: the model's frame, or none while no face is found or the face being read is
+// out of the picture.
 function seen({ data }) {
+  if (data.say || data.show) return status(data.say || data.show);
   if (data.failed) return failed(data.failed);
   if (data.faces) return asked && asked(data.faces);
   unseen -= 1;
   if (data.fixMs !== null) {
-    // Not once a video's reading has stopped: its picture may have been moved since.
-    if (reading || mode === 'camera') mark(data.found ? [data.box] : []);
+    // Not once a video's reading has stopped: its picture may have been moved since. Nor a face that is still
+    // being looked at: it may be someone else's.
+    if (reading || mode === 'camera') mark(data.found && data.sure ? [data.box] : []);
     if (data.found) following = data.box;
     if (tally) tally.fixes.push(data.fixMs);
   }
   if (tally) tally.cuts.push(data.cutMs);
+  // Frames of a face not yet known to be the one picked wait: they are read once it is, and dropped if it is not.
+  if (data.fresh || data.away) {
+    for (const one of unsure) owe(one.slots);
+    unsure = [];
+  }
   if (data.frame) {
     show(data.frame);
-    for (let i = 0; i < data.slots; i += 1) pending.push(data.frame);
+    unsure.push(data);
+    if (data.sure) {
+      for (const one of unsure) feed(one);
+      unsure = [];
+    }
+  } else owe(data.slots);
+  $('mouth').style.opacity = data.missed || data.away || !data.sure ? 0.4 : 1;
+  // Away from when the face is not found until a face is known to be theirs again, not while one is looked at.
+  if (reading && data.away && !away) {
+    [away, following, tally.left] = [true, null, tally.left + 1];
+    status(`That face is out of the picture since ${clock(data.time / 1000)}. The video plays on, and the reading goes on when the face is back.`);
+  } else if (reading && away && data.frame && data.sure) {
+    away = false;
+    status('Reading the face you picked. Click another face to read that one instead.');
   }
-  $('mouth').style.opacity = data.missed ? 0.4 : 1;
-  // A second of fixes without the face a person picked: it left the picture, or the scene changed.
-  if (mode === 'video' && reading && data.missed >= 8) return lostFace();
   pump();
   resume();
 }
@@ -198,16 +220,46 @@ function mark(boxes) {
   for (const [left, top, right, bottom] of boxes) context.strokeRect(left, top, right - left, bottom - top);
 }
 
-// Send the model what has arrived, unless it is still at work: then the frames wait and go together. The end is
-// sent once the eyes have answered every picture, so the last word's frames are in it.
+// A frame for the model, on as many places of its 25 a second as its picture fills. Places that went without a
+// frame, under a second of them, take this one too, so the words keep their pace.
+function feed({ frame, slots: places, time }) {
+  if (!places) return;  // A camera's picture between two readings, which only keeps the face found.
+  let stream = streams[streams.length - 1];
+  if (!stream || stream.over) streams.push(stream = { at: time, frames: 0, over: false, last: false });
+  if (stream.frames) places += owed;
+  for (let i = 0; i < places; i += 1) pending.push(frame);
+  stream.frames += places;
+  owed = 0;
+}
+
+// Places that get no frame: the face was not found. A second of them ends what was being said: its words settle
+// now, and what follows is read afresh.
+function owe(places) {
+  const stream = streams[streams.length - 1];
+  owed += places;
+  if (stream && !stream.over && owed >= 25) {
+    stream.over = true;
+    pending.push(null);
+  }
+}
+
+// Send the model what has arrived, unless it is still at work: then the frames wait and go together. Frames go up
+// to where what was being said ends, and the model is told that it ends there. The reading's own end is marked once
+// the eyes have answered every picture, so the last word's frames come before it.
 function pump() {
-  const end = ending && !unseen;
-  if (waiting || !(pending.length || end)) return;
-  const each = loaded.frame_size ** 2, pixels = new Float32Array(pending.length * each);
-  pending.forEach((frame, i) => pixels.set(frame, i * each));
-  model.postMessage({ pixels, count: pending.length, end }, [pixels.buffer]);
-  [waiting, pending] = [true, []];
-  if (end) ending = false;
+  if (ending && !unseen) {
+    let stream = streams[streams.length - 1];
+    if (!stream || stream.over) streams.push(stream = { at: 0, frames: 0 });
+    Object.assign(stream, { over: true, last: true });
+    pending.push(null);
+    ending = false;
+  }
+  if (waiting || !pending.length) return;
+  const end = pending.indexOf(null), count = end < 0 ? pending.length : end;
+  const each = loaded.frame_size ** 2, pixels = new Float32Array(count * each);
+  for (let i = 0; i < count; i += 1) pixels.set(pending[i], i * each);
+  model.postMessage({ pixels, count, end: end >= 0 }, [pixels.buffer]);
+  [waiting, pending] = [true, pending.slice(end < 0 ? count : count + 1)];
 }
 
 // A video that waited goes on once the eyes are free and the model is within five seconds of it.
@@ -229,17 +281,17 @@ function heard({ data }) {
   } else {
     // An answer: paragraphs that ended join the list; the one being spoken is the draft, its settled words in
     // ink and the ones a later read may still change in grey.
-    const { read, stopped } = data;
-    const seconds = (performance.now() - tally.began) / 1000, behind = Math.max(0, (slots - read.upto) / 25);
+    const { read, stopped } = data, stream = streams[0];
+    const seconds = (performance.now() - tally.began) / 1000, behind = Math.max(0, (streams.reduce((sum, one) => sum + one.frames, 0) - read.upto) / 25);
     tally.reads += 1;
     const numbers = { read_ms: Math.round(read.ms), read_video_s: +(read.frames / 25).toFixed(1), behind_s: +behind.toFixed(1), source_fps: +((tally.last - tally.first) / seconds).toFixed(1),
-      pictures_fps: +(tally.pictures / seconds).toFixed(1), pictures_lost: tally.lost, fixes_fps: +(tally.fixes.length / seconds).toFixed(1), fix_ms: +median(tally.fixes).toFixed(1), cut_ms: +median(tally.cuts).toFixed(1) };
+      pictures_fps: +(tally.pictures / seconds).toFixed(1), pictures_lost: tally.lost, times_away: tally.left, fixes_fps: +(tally.fixes.length / seconds).toFixed(1), fix_ms: +median(tally.fixes).toFixed(1), cut_ms: +median(tally.cuts).toFixed(1) };
     $('numbers').textContent = `${numbers.pictures_fps} pictures a second read${tally.lost ? `, ${tally.lost} lost` : ''}; face found in ${numbers.fix_ms.toFixed(0)} ms, mouth cut in ${numbers.cut_ms.toFixed(0)} ms. Last read: ${(read.ms / 1000).toFixed(1)} s for ${numbers.read_video_s} s of video, ${numbers.behind_s} s behind.`;
     for (const { text, from, to } of read.over) {
       const said = document.createElement('p');
       if (mode === 'video') {
         const time = document.createElement('time');
-        time.textContent = clock(origin / 1000 + from / 25);
+        time.textContent = clock(stream.at / 1000 + from / 25);
         said.append(time);
       }
       said.append(text);
@@ -249,7 +301,8 @@ function heard({ data }) {
     $('firm').textContent = read.firm;
     $('loose').textContent = read.firm && read.loose ? ` ${read.loose}` : read.loose;
     draft.scrollIntoView({ block: 'nearest' });
-    if (stopped) {
+    if (stopped) streams.shift();
+    if (stopped && stream.last) {
       report({ threads, frame_size: loaded.frame_size, face_on: faceOn, stopped_after_s: +seconds.toFixed(1), wait_after_stop_ms: Math.round(performance.now() - stoppedAt), reads: tally.reads, ...numbers });
       ready();
     }
@@ -257,8 +310,8 @@ function heard({ data }) {
 }
 
 function start() {
-  [reading, pending, slots, held, following] = [true, [], 0, false, null];
-  tally = { began: performance.now(), pictures: 0, lost: 0, fixes: [], cuts: [], reads: 0, first: 0, last: 0 };
+  [reading, pending, slots, held, following, streams, owed, unsure, away] = [true, [], 0, false, null, [], 0, [], false];
+  tally = { began: performance.now(), pictures: 0, lost: 0, left: 0, fixes: [], cuts: [], reads: 0, first: 0, last: 0 };
   $('firm').textContent = $('loose').textContent = '';
   button.textContent = 'Stop';
   button.className = '';
@@ -290,10 +343,6 @@ function ready() {
   }
   button.className = 'away';
   findFaces();
-}
-
-function lostFace() {
-  stop(`Lost the face at ${clock(picture.currentTime)}. `);
 }
 
 // A phone that dims its screen stops the camera, so ask it to stay awake.
@@ -397,7 +446,7 @@ function pick([x, y]) {
   if (!inside.length) return;
   const near = (face) => Math.hypot(face.middle[0] - x, face.middle[1] - y);
   const face = inside.reduce((best, one) => (near(one) < near(best) ? one : best));
-  eyes.postMessage({ follow: face.middle, chosen: true, width: face.box[2] - face.box[0] });
+  eyes.postMessage({ follow: face.middle, chosen: true, width: face.box[2] - face.box[0], face: faces.indexOf(face) });
   faces = [];
   start();
 }
@@ -503,6 +552,8 @@ async function openVideo(from) {
     await openEyes();
     await openModel();
     button.onclick = () => { if (reading) stop(); };
+    // Some files load and play, and then the browser cannot decode them from a moment it was moved to.
+    picture.onerror = () => failed('this browser cannot decode the video from here');
     $('place').max = picture.duration;
     placed();
     $('bar').hidden = false;
