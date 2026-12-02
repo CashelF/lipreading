@@ -81,20 +81,22 @@ function faceIn(found, left, top, size) {
 // finder: MediaPipe's landmarks for single pictures.
 function facesIn(finder, picture) {
   const [width, height] = [picture.width, picture.height], side = Math.min(width, height), found = [];
-  const look = (left, top, wide, high) => {
-    const canvas = new OffscreenCanvas(wide, high);
-    canvas.getContext('2d').drawImage(picture, left, top, wide, high, 0, 0, wide, high);
-    for (const face of finder.detect(canvas).faceLandmarks.map((one) => faceIn(one, left, top, [wide, high]))) {
+  const add = (faces) => {
+    for (const face of faces) {
       // The same face again when its middle lies in a box already found.
       if (!found.some(({ box }) => face.middle[0] >= box[0] && face.middle[0] <= box[2] && face.middle[1] >= box[1] && face.middle[1] <= box[3])) found.push(face);
     }
   };
-  look(0, 0, width, height);
-  const long = Math.max(width, height);
+  add(finder.detect(picture).faceLandmarks.map((one) => faceIn(one, 0, 0, [width, height])));
+  // One canvas for every square of every picture: a video's faces are looked for several times a second, which
+  // with a canvas for each look would be thousands of them in a few minutes.
+  if (!facesIn.square) facesIn.square = new OffscreenCanvas(side, side);
+  const square = facesIn.square, long = Math.max(width, height);
+  if (square.width !== side) [square.width, square.height] = [side, side];
   for (let along = 0; long > side && along < long - side / 2; along += side / 2) {
-    const start = Math.round(Math.min(along, long - side));
-    if (width > height) look(start, 0, side, side);
-    else look(0, start, side, side);
+    const start = Math.round(Math.min(along, long - side)), [left, top] = width > height ? [start, 0] : [0, start];
+    square.getContext('2d').drawImage(picture, left, top, side, side, 0, 0, side, side);
+    add(finder.detect(square).faceLandmarks.map((one) => faceIn(one, left, top, [side, side])));
   }
   return found;
 }
