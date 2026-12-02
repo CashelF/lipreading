@@ -81,20 +81,22 @@ function faceIn(found, left, top, size) {
 // finder: MediaPipe's landmarks for single pictures.
 function facesIn(finder, picture) {
   const [width, height] = [picture.width, picture.height], side = Math.min(width, height), found = [];
-  const look = (left, top, wide, high) => {
-    const canvas = new OffscreenCanvas(wide, high);
-    canvas.getContext('2d').drawImage(picture, left, top, wide, high, 0, 0, wide, high);
-    for (const face of finder.detect(canvas).faceLandmarks.map((one) => faceIn(one, left, top, [wide, high]))) {
+  const add = (faces) => {
+    for (const face of faces) {
       // The same face again when its middle lies in a box already found.
       if (!found.some(({ box }) => face.middle[0] >= box[0] && face.middle[0] <= box[2] && face.middle[1] >= box[1] && face.middle[1] <= box[3])) found.push(face);
     }
   };
-  look(0, 0, width, height);
-  const long = Math.max(width, height);
+  add(finder.detect(picture).faceLandmarks.map((one) => faceIn(one, 0, 0, [width, height])));
+  // One canvas for every square of every picture: a video's faces are looked for several times a second, which
+  // with a canvas for each look would be thousands of them in a few minutes.
+  if (!facesIn.square) facesIn.square = new OffscreenCanvas(side, side);
+  const square = facesIn.square, long = Math.max(width, height);
+  if (square.width !== side) [square.width, square.height] = [side, side];
   for (let along = 0; long > side && along < long - side / 2; along += side / 2) {
-    const start = Math.round(Math.min(along, long - side));
-    if (width > height) look(start, 0, side, side);
-    else look(0, start, side, side);
+    const start = Math.round(Math.min(along, long - side)), [left, top] = width > height ? [start, 0] : [0, start];
+    square.getContext('2d').drawImage(picture, left, top, side, side, 0, 0, side, side);
+    add(finder.detect(square).faceLandmarks.map((one) => faceIn(one, left, top, [side, side])));
   }
   return found;
 }
@@ -124,9 +126,15 @@ class Mouth {
     return { left: Math.round(middle[0] - 1.5 * width), top: Math.round(middle[1] - 1.5 * width), side: Math.round(3 * width) };
   }
 
-  // Looks for the followed face in `source` (width x height) at `time` in ms, which must keep rising. Whether it
-  // found it; when not, the cut stays where the last fix put it.
+  // Looks for the followed face in `source` (width x height) at `time` in ms, which must keep rising, and lays the
+  // cut on it. Whether it found it; when not, the cut stays where the last fix put it.
   fix(source, width, height, time) {
+    const face = this.find(source, width, height, time);
+    return face ? this.place(face) : this.miss();
+  }
+
+  // The followed face in `source` as MediaPipe's tracking finds it (faceIn), or none.
+  find(source, width, height, time) {
     // A camera's face that fills most of the picture is looked for in all of it; a smaller one in the square around
     // it. A face a person picked is always looked for in its square: of the whole picture MediaPipe gives one face,
     // and beside another large face that may be the other one.
@@ -145,15 +153,25 @@ class Mouth {
     } else {
       found = this.tracker.detectForVideo(source, time).faceLandmarks.map((one) => faceIn(one, 0, 0, [width, height]));
     }
-    let face = found[0];
-    // A face that is further from the last fix than it is wide is someone else.
-    if (face && this.target && Math.hypot(face.middle[0] - this.target[0], face.middle[1] - this.target[1]) > face.box[2] - face.box[0]) face = null;
-    if (!face) {
-      this.missed += 1;
-      // A camera's face that went missing may be anywhere when it is back; a chosen face must come back where it was.
-      if (!this.chosen && this.missed >= 2) [this.target, this.zoom] = [null, null];
-      return false;
-    }
+    const face = found[0];
+    return face && !this.far(face) ? face : null;
+  }
+
+  // A face that is further from the last fix than it is wide is someone else.
+  far(face) {
+    return Boolean(this.target) && Math.hypot(face.middle[0] - this.target[0], face.middle[1] - this.target[1]) > face.box[2] - face.box[0];
+  }
+
+  // A picture in which the followed face was not found.
+  miss() {
+    this.missed += 1;
+    // A camera's face that went missing may be anywhere when it is back; a chosen face must come back where it was.
+    if (!this.chosen && this.missed >= 2) [this.target, this.zoom] = [null, null];
+    return false;
+  }
+
+  // Lays the cut on `face` (faceIn), the followed face as found in the latest picture.
+  place(face) {
     const wide = face.box[2] - face.box[0];
     Object.assign(this, { target: face.middle, box: face.box, missed: 0 });
     // The square moves only when the face has left its middle or changed size, so MediaPipe keeps its own track.

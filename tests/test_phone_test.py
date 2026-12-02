@@ -35,8 +35,8 @@ def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
     assert b'Lipreader speed test' in page.read()
     assert b'Lipreader live test' in urllib.request.urlopen(address + '/live').read()
     # Each worker, and everything a page or a worker loads from here.
-    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js')}
-    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js']), ('convert.js', ['loader.js'])):
+    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js', 'person.js')}
+    for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js', 'loader.js', 'person.js']), ('convert.js', ['loader.js'])):
         assert re.search(r'importScripts\(([^)]*)\)', scripts[worker]).group(1).replace("'", '').split(', ') == needs
     for either, needs in (('/', ['mouth.js']), ('/live', [])):
         html = urllib.request.urlopen(address + either).read().decode()
