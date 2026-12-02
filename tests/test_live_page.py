@@ -142,6 +142,7 @@ PIECES = ['<blank>', '<unk>', '\u2581go', 'ing', '\u2581to', '\u2581the', '\u258
 READ = """
   globalThis.ort = { Tensor: class { constructor(type, data, dims) { Object.assign(this, { data, dims }); } } };
   const vocabulary = given.pieces.length + 1;
+  let calls = 0;
   const model = { made: { resolution: 2 },
     frontend: { run: async ({ video }) => {
       const features = new Float32Array(video.dims[1] * 768);
@@ -150,7 +151,10 @@ READ = """
     } },
     encoder: { run: async ({ features }) => {
       const ctc = new Float32Array(features.dims[1] * vocabulary);
-      for (let t = 0; t < features.dims[1]; t += 1) ctc[t * vocabulary + features.data[t * 768]] = 1;
+      // `given.blank`: on the encoder's reads of these numbers, the model sees no speech after the first 40 frames.
+      calls += 1;
+      const upto = (given.blank || []).includes(calls) ? 40 : features.dims[1];
+      for (let t = 0; t < features.dims[1]; t += 1) ctc[t * vocabulary + (t < upto ? features.data[t * 768] : 0)] = 1;
       return { ctc: { getData: async () => ctc } };
     } } };
   const reader = new Reader(model, given.pieces), answers = [], held = [];
@@ -175,8 +179,8 @@ def spoken(words, gap=6):
     return stream, ' '.join(''.join(PIECES[piece] for piece in word).replace('\u2581', '') for word in words)
 
 
-def read(stream, rate, step, tmp_path):
-    return in_page(READ, {'pieces': PIECES, 'stream': stream, 'step': step, 'rate': rate}, tmp_path)
+def read(stream, rate, step, tmp_path, blank=()):
+    return in_page(READ, {'pieces': PIECES, 'stream': stream, 'step': step, 'rate': rate, 'blank': list(blank)}, tmp_path)
 
 
 @pytest.mark.parametrize('rate', [FAST, SLOW])
@@ -197,6 +201,32 @@ def test_every_word_is_said_once_however_the_frames_arrive(rate, step, tmp_path)
     firm = [answer['firm'] for answer in got['answers'][:-1]]
     assert all(later.startswith(earlier) for earlier, later in zip(firm, firm[1:]))
     assert all(text.startswith(answer['firm']) for answer in got['answers'][:-1])
+
+
+@pytest.mark.parametrize('blank', [[20], [15, 19]])
+def test_one_read_that_goes_blank_on_speech_loses_no_words(blank, tmp_path):
+    # The real model now and then reads seconds of speech as blank that the read before read well. The made-up one
+    # does so on the reads numbered in `blank`: everything after their first 40 frames. A fast device, which reads
+    # every stretch several times: a slow one reads most frames once and has nothing to hold such a read against.
+    sentence = [[2, 3], [4], [5], [6, 7], [4], [2], [4], [5], [6]] * 5  # 18 seconds without a pause.
+    stream, text = spoken(sentence)
+    got = read([0] * 40 + stream + [0] * 3, FAST, 5, tmp_path, blank)
+    parts = [part['text'] for answer in got['answers'] for part in answer['over']]
+    assert parts == [text]  # Every word once, and no paragraph ended in the middle of the speech.
+    assert sum(bool(answer.get('doubted')) for answer in got['answers']) == len(blank)
+    # The words on the page do not shrink at the read that is not believed.
+    for before, answer in zip(got['answers'], got['answers'][1:]):
+        if answer.get('doubted'):
+            assert (answer['firm'], answer['loose']) == (before['firm'], before['loose'])
+
+
+def test_speech_that_stays_gone_in_a_second_read_is_gone(tmp_path):
+    # Two reads in a row that find no speech where one before found it are believed: the paragraph ends there.
+    stream, text = spoken([[2, 3], [4], [5], [6, 7], [4], [2], [4], [5], [6]] * 5)
+    got = read([0] * 40 + stream + [0] * 3, FAST, 5, tmp_path, [20, 21])
+    parts = [part['text'] for answer in got['answers'] for part in answer['over']]
+    assert len(parts) == 2 and len(' '.join(parts).split()) < len(text.split())
+    assert [bool(answer.get('doubted')) for answer in got['answers'][19:21]] == [True, False]
 
 
 def test_a_slow_device_settles_words_sooner_and_reads_less_often(tmp_path):

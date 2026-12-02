@@ -19,6 +19,8 @@ const LONGEST = 400;  // One read takes 16 seconds at most, as long as the longe
 const USE = 0.9;      // The share of real time reading may take, so a device never falls further behind.
 const SPARE = 15;     // Unsettled frames a device may re-read, times its speed: 6 s at ten times real time, 1 s at 1.5.
 const SETTLE = 150;   // No word stays unsettled longer than this.
+const DOUBT = 4;      // A read that has lost this many pieces the read before found, and a quarter of them, is not
+                      // believed at once: now and then the model reads seconds of speech as blank (docs/TRAINING.md).
 
 class Reader {
   // model: what loader.js's loadModel returns. pieces: the vocabulary's pieces by id (the export's pieces.json).
@@ -38,6 +40,9 @@ class Reader {
     this.upto = 0;        // Read so far.
     this.settled = 0;     // Pieces before this are settled.
     this.paragraph = [];  // The settled pieces of the paragraph being spoken: [piece, frame].
+    this.loose = [];      // The pieces the last read found and left unsettled, and where that read ended.
+    this.looseTo = 0;
+    this.doubted = false; // The last read was not believed.
   }
 
   // pixels: `count` normalized frames, size x size each, in one Float32Array.
@@ -108,14 +113,30 @@ class Reader {
     const ran = this.frames.length ? await this.see() : 0;
     const looked = performance.now();
     // Everything not settled is read; what the device can afford beyond that goes to settled frames before it, as
-    // context. The last read takes all its context whatever arrived since the one before: its words are final, and
-    // the model can read a stretch as blank that it read well with more before it (docs/TRAINING.md).
+    // context. Two reads take all their context whatever arrived since the one before, because the model can read a
+    // stretch as blank that it reads well with more before it (docs/TRAINING.md): the last, whose words are final,
+    // and the one after a read that was not believed, so that it begins elsewhere.
     const need = Math.max(this.floor, this.settled - MARGIN);
-    const context = end ? CONTEXT : Math.min(CONTEXT, Math.max(0, this.afford(fresh) - (arrived - need)));
+    const context = end || this.doubted ? CONTEXT : Math.min(CONTEXT, Math.max(0, this.afford(fresh) - (arrived - need)));
     const begin = Math.max(this.floor, arrived - LONGEST, need - context, this.first);
     let found = arrived - begin >= 12 ? (await this.find(begin, arrived)).filter(([, frame]) => frame >= this.settled) : [];
     const now = performance.now();
     this.upto = arrived;
+    // What this read took sets the pace of the next ones.
+    const paced = () => {
+      if (ran) this.rate.frontend = (looked - start) / ran;
+      if (arrived - begin >= 12) this.rate.encoder = (now - looked) / (arrived - begin);
+    };
+    // Speech the read before found cannot have gone quiet since. A read that lost much of it is not believed: the
+    // words stay as that read left them, and the next read decides. A second read that has lost them too is
+    // believed, and so is the last read, since nothing comes after it.
+    const had = this.loose.filter(([, frame]) => frame < this.looseTo - KEEP).length;
+    const has = found.filter(([, frame]) => frame < this.looseTo - KEEP).length;
+    this.doubted = !end && !this.doubted && had - has >= Math.max(DOUBT, had / 4);
+    if (this.doubted) {
+      paced();
+      return { over, firm: this.text(this.paragraph), loose: this.text(this.loose), upto: arrived, ms: now - start, frames: arrived - begin, doubted: true };
+    }
     if (!found.length) {
       // Nobody speaking.
       if (this.paragraph.length) close();
@@ -149,9 +170,8 @@ class Reader {
       this.seen = Math.max(0, this.seen - gone);
       this.first += gone;
     }
-    // What this read took sets the pace of the next ones.
-    if (ran) this.rate.frontend = (looked - start) / ran;
-    if (arrived - begin >= 12) this.rate.encoder = (now - looked) / (arrived - begin);
+    [this.loose, this.looseTo] = [found, arrived];
+    paced();
     return { over, firm: this.text(this.paragraph), loose: this.text(found), upto: arrived, ms: now - start, frames: arrived - begin };
   }
 }
