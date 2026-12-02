@@ -1,49 +1,71 @@
-// Shared by the workers of the phone test (model.js) and the live page (live.js): download the exported files,
-// keeping them in the browser's cache storage, load them, and check their output against the export's reference.
+// Shared by the workers of the page (live.js, eyes.js, convert.js) and of the speed test (model.js): fetch the large
+// files, keeping them in the browser's cache storage, load the model, and check its output against the export's
+// reference.
 const say = (text) => postMessage({ say: text });
 const median = (values) => values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
-async function download(base, file, label) {
-  // Kept in the browser's cache storage under the file's date and size, so a later run or turn does not download
-  // again. The browser's own cache is never used: it once served the files of an earlier export.
-  const url = new URL(file, base).href;
-  let cache = null, key = null;
-  try {
-    const head = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-    key = `${url}?v=${encodeURIComponent(head.headers.get('Last-Modified') + head.headers.get('Content-Length'))}`;
-    cache = await caches.open('lipreader-speed-test');
-    const kept = await cache.match(key);
-    if (kept) return { bytes: new Uint8Array(await kept.arrayBuffer()), kept: true };
-    for (const old of await cache.keys()) if (old.url.startsWith(url)) await cache.delete(old);
-  } catch (error) { cache = null; }
-  const response = await fetch(url, { cache: 'no-store' });
-  if (!response.ok) throw new Error(`${file}: ${response.status}`);
-  const total = Number(response.headers.get('Content-Length'));
+// What files.json says of the large files (build.py): each one's size and the parts it comes in.
+let listed = null;
+async function sizes(base) {
+  listed = listed || await (await fetch(new URL('files.json', base).href, { cache: 'no-store' })).json();
+  return listed;
+}
+
+// Tells the page how far a download of `total` bytes is, at each new hundredth: { doing, share, note }.
+function teller(doing, total) {
+  let shown = -1;
+  return (done) => {
+    const percent = Math.floor(done / total * 100);
+    if (percent !== shown) postMessage({ doing, share: (shown = percent) / 100, note: `${Math.round(done / 1e6)} of ${Math.round(total / 1e6)} MB` });
+  };
+}
+
+// One large file, put together from its parts. A part is named after its contents and kept in the browser's cache
+// storage, so it is downloaded once, a download that broke off goes on where it stopped, and a new version of
+// the page fetches only what changed. The browser's own cache is never used: it once served the files of an
+// earlier export. told: is given the bytes there so far, whenever more have come down.
+async function download(base, file, told) {
+  const { bytes: total, parts } = (await sizes(base))[file];
   const bytes = new Uint8Array(total);
-  const reader = response.body.getReader();
-  let done = 0, shown = -1;
-  for (;;) {
-    const part = await reader.read();
-    if (part.done) break;
-    bytes.set(part.value, done);
-    done += part.value.length;
-    const percent = Math.floor(done / total * 10) * 10;
-    if (percent !== shown) {
-      shown = percent;
-      // Shown on the page at every tenth; for a large file also sent back at every fifth, so a run that stops
-      // part way says how far it got.
-      postMessage(total > 5e7 && percent % 20 === 0 ? { say: `Downloading ${label}: ${percent}%` } : { show: `Downloading ${label}: ${percent}%` });
+  let cache = null;
+  try {
+    cache = await caches.open('lipreader-speed-test');
+    // Parts of files that are no longer the site's go.
+    const wanted = new Set(Object.values(listed).flatMap((one) => one.parts.map((part) => new URL(part, base).href)));
+    for (const old of await cache.keys()) if (!wanted.has(old.url)) await cache.delete(old);
+  } catch (error) { cache = null; }  // Some private windows have no storage: then everything is downloaded each time.
+  let done = 0, kept = true;
+  for (const part of parts) {
+    const url = new URL(part, base).href, start = done;
+    const had = cache && await cache.match(url).catch(() => null);
+    if (had) {
+      const piece = new Uint8Array(await had.arrayBuffer());
+      bytes.set(piece, done);
+      done += piece.length;
+      continue;
     }
+    kept = false;
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`${file}: ${response.status}`);
+    const reader = response.body.getReader();
+    for (;;) {
+      const piece = await reader.read();
+      if (piece.done) break;
+      bytes.set(piece.value, done);
+      done += piece.value.length;
+      told(done);
+    }
+    if (cache) await cache.put(url, new Response(bytes.slice(start, done))).catch(() => null);
   }
-  if (cache) await cache.put(key, new Response(bytes)).catch(() => null);
-  return { bytes, kept: false };
+  if (done !== total) throw new Error(`${file}: ${done} of ${total} bytes came`);
+  return { bytes, kept };
 }
 
 // Loads the four graphs and checks them. Returns them with the export's description and what loading took.
 async function loadModel(base, threads) {
   importScripts(new URL('ort/ort.wasm.min.js', base).href);  // Defines the global ort.
   ort.env.wasm.wasmPaths = new URL('ort/', base).href;
-  // Several CPU threads need an isolated page, which the server's headers ask for.
+  // Several CPU threads need an isolated page (isolate.js).
   ort.env.wasm.numThreads = threads;
   const made = await (await fetch(new URL('model/export.json', base).href, { cache: 'no-store' })).json();
   const size = made.resolution;
@@ -53,26 +75,30 @@ async function loadModel(base, threads) {
   const asSaved = { executionProviders: ['wasm'], graphOptimizationLevel: 'disabled' };
   const optimized = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
   // One file at a time, each dropped once the runtime has its own copy: the encoder alone is a third of a gigabyte.
-  let megabytes = 0, waited = 0, loading = 0, keptModel = false;
-  const load = async (file, label, options) => {
+  const files = { encoder: 'model/encoder-int8.ort', frontend: 'model/frontend-int8.ort', memory: 'model/memory.onnx', decoder: 'model/decoder.onnx' };
+  const large = await sizes(base);
+  const told = teller('Downloading the model', Object.values(files).reduce((sum, file) => sum + large[file].bytes, 0));
+  let megabytes = 0, waited = 0, loading = 0, keptModel = false, before = 0;
+  const load = async (file, options) => {
     let start = performance.now();
-    let fetched = await download(base, file, label);
+    let fetched = await download(base, file, (done) => told(before + done));
     waited += performance.now() - start;
+    before += fetched.bytes.length;
     megabytes += fetched.bytes.length / 1e6;
-    keptModel = keptModel || (file.includes('encoder') && fetched.kept);
-    if (fetched.bytes.length > 5e7) say(`Loading ${label}…`);
+    keptModel = keptModel || (file === files.encoder && fetched.kept);
+    if (file === files.encoder) say('Loading the model…');
     start = performance.now();
     const session = await ort.InferenceSession.create(fetched.bytes, options);
     loading += performance.now() - start;
-    if (fetched.bytes.length > 5e7) say(`Loaded ${label}.`);
+    if (file === files.encoder) say('Loaded the model.');
     fetched = null;
     return session;
   };
   say('Downloading and loading the model…');
-  const encoder = await load('model/encoder-int8.ort', 'the model', asSaved);
-  const frontend = await load('model/frontend-int8.ort', 'the front end', asSaved);
-  const memory = await load('model/memory.onnx', 'the decoder', optimized);
-  const decoder = await load('model/decoder.onnx', 'the decoder', optimized);
+  const encoder = await load(files.encoder, asSaved);
+  const frontend = await load(files.frontend, asSaved);
+  const memory = await load(files.memory, optimized);
+  const decoder = await load(files.decoder, optimized);
   Object.assign(loaded, { download_s: +(waited / 1000).toFixed(1), megabytes: Math.round(megabytes), kept_from_earlier: keptModel, load_s: +(loading / 1000).toFixed(1) });
   // Does this browser compute what the export computed? A made-up clip and the expected states come with the model.
   say('Checking the output…');

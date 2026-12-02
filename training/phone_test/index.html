@@ -30,6 +30,7 @@ th { color: var(--ink2); font-weight: 500; }
   <p id="verdict"></p>
   <table id="numbers" hidden><tr><th>Step</th><th>Result</th></tr></table>
 </main>
+<script src="isolate.js"></script>
 <script src="mouth.js"></script>
 <script>
 const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
@@ -123,13 +124,19 @@ async function main() {
     const next = () => new Promise((resolve, reject) => {
       model.onmessage = (event) => {
         if (event.data.say) say(event.data.say);
-        else if (event.data.show) document.getElementById('status').textContent = event.data.show;
+        else if (event.data.doing) {
+          // How far a download is: shown at every hundredth, and sent back at every fifth, so a run that stops
+          // part way says how far it got.
+          const percent = Math.round(event.data.share * 100), text = `${event.data.doing}: ${percent}%`;
+          if (percent % 20) document.getElementById('status').textContent = text;
+          else say(text);
+        }
         else if (event.data.failed) reject(new Error(event.data.failed));
         else resolve(event.data);
       };
       model.onerror = (event) => reject(new Error(event.message || 'the model worker stopped'));
     });
-    model.postMessage({ base: location.href.split('?')[0], threads });
+    model.postMessage({ base: new URL('.', location.href).href, threads });
     Object.assign(result, (await next()).ready);
     if (!turn) row(result.kept_from_earlier ? 'Kept from an earlier run' : 'Download', `${result.megabytes} MB in ${result.download_s} s`);
     if (!turn) row('Load', `${result.load_s} s`);
@@ -187,12 +194,13 @@ async function main() {
   if (!(await report(result))) document.getElementById('status').textContent = 'Done, but the numbers could not be sent back. Please send a screenshot.';
   button.disabled = false;
 }
-fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json()).then((made) => {
-  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx'].reduce((sum, name) => sum + made.megabytes[name], 0);
-  document.getElementById('size').textContent = `about ${Math.round(megabytes)}`;
+fetch('files.json', { cache: 'no-store' }).then((response) => response.json()).then((large) => {
+  const bytes = Object.keys(large).filter((file) => file.startsWith('model/')).reduce((sum, file) => sum + large[file].bytes, 0);
+  document.getElementById('size').textContent = `about ${Math.round(bytes / 1e6)}`;
 }).catch(() => null);
 document.getElementById('go').onclick = main;
-if (query.has('auto')) main();
+// Not on a page that is about to load once more to get its threads (isolate.js).
+if (query.has('auto') && !isolating) main();
 </script>
 </body>
 </html>

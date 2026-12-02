@@ -24,13 +24,13 @@ function portrait(source, face, context) {
 }
 
 // The recognition model in this worker, on one thread: it is asked a few times a second at most. `base` is the
-// folder with the runtime's files and the model's. Gives a function from a picture and a face in it to the face's
-// print, as long as 1.
+// page's folder. Gives a function from a picture and a face in it to the face's print, as long as 1.
 async function recognizer(base) {
-  importScripts(`${base}ort.wasm.min.js`);  // Defines the global ort.
-  ort.env.wasm.wasmPaths = base;
+  const folder = new URL('ort/', base).href, file = 'ort/face_recognition_sface_2021dec.onnx';
+  importScripts(`${folder}ort.wasm.min.js`);  // Defines the global ort.
+  ort.env.wasm.wasmPaths = folder;
   ort.env.wasm.numThreads = 1;
-  const { bytes } = await download(base, 'face_recognition_sface_2021dec.onnx', 'face recognition');
+  const { bytes } = await download(base, file, teller('Downloading what tells faces apart', (await sizes(base))[file].bytes));
   const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
   const context = new OffscreenCanvas(FACE, FACE).getContext('2d', { willReadFrequently: true });
   return async (source, face) => {
