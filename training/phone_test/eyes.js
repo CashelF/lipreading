@@ -4,15 +4,16 @@
 // from the others, and find it again after a cut or an absence (person.js).
 importScripts('mouth.js', 'loader.js', 'person.js');
 
-let base = null, mouth = null, finder = null, print = null;
+let base = null, folder = null;  // The page's folder, and the one in it with MediaPipe's files and the runtime's.
+let mouth = null, finder = null, print = null;
 let since = 0;      // Pictures since the last fix.
 let offered = null; // Video: the picture last looked at for faces to pick from, and those faces.
 let person = null;  // Video: the person picked. None for a camera, which is read whichever face it shows.
 let line = Promise.resolve();  // One message at a time: a picture's answer may wait for the recognition model.
 
-async function open({ folder, size }) {
-  base = folder;
-  const face = await faceLandmarker(base);
+async function open({ base: site, size }) {
+  [base, folder] = [site, new URL('ort/', site).href];
+  const face = await faceLandmarker(folder);
   mouth = new Mouth(face.tracker, size);
   postMessage({ ready: face.delegate });
 }
@@ -46,7 +47,7 @@ async function see({ picture, id, slots, time, waiting }) {
 // Every face in one picture, for a person to pick from. The picture is kept until the next one, for the print of
 // the face picked. A video's first look also loads what tells faces apart.
 async function look(picture) {
-  if (!finder) finder = (await faceLandmarker(base, { runningMode: 'IMAGE', numFaces: 4 })).tracker;
+  if (!finder) finder = (await faceLandmarker(folder, { runningMode: 'IMAGE', numFaces: 4 })).tracker;
   if (!print) print = await recognizer(base);
   if (offered) offered.picture.close();
   offered = { picture, faces: facesIn(finder, picture) };
@@ -62,6 +63,6 @@ async function follow({ follow: point, chosen, width, face }) {
 }
 
 onmessage = ({ data }) => {
-  line = line.then(() => (data.folder ? open(data) : data.look ? look(data.look) : data.picture ? see(data) : follow(data)))
+  line = line.then(() => (data.base ? open(data) : data.look ? look(data.look) : data.picture ? see(data) : follow(data)))
     .catch((error) => postMessage({ failed: String(error && error.message ? error.message : error).slice(0, 300) }));
 };

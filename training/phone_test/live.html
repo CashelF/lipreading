@@ -3,74 +3,231 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lipreader live test</title>
+<title>Still: lip reading in your browser</title>
+<meta name="description" content="Reads lips from your camera or from a face in a video, without sound. It runs in your browser: the pictures and the words never leave your device.">
+<meta property="og:title" content="Still: lip reading in your browser">
+<meta property="og:description" content="Reads lips from your camera or from a face in a video, without sound, on your own device.">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#181c19" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23252620'/%3E%3Cpath d='M6 16c3-4 6-5 8-5 1 0 1.5 .5 2 .5s1-.5 2-.5c2 0 5 1 8 5-3 4-6 6-10 6s-7-2-10-6z' fill='none' stroke='%23f6f5f1' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpath d='M6 16c3 1 7 1.5 10 1.5s7-.5 10-1.5' fill='none' stroke='%23f6f5f1' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
+<script src="isolate.js"></script>
+<script>
+// The palette is the one chosen on the site this page is part of (its day and night button keeps the choice
+// here), else the device's.
+try {
+  const chosen = localStorage.getItem('cash-theme');
+  if (chosen === 'light' || chosen === 'dark') document.documentElement.dataset.theme = chosen;
+} catch (error) { /* The device's then. */ }
+</script>
 <style>
-:root { --bg: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --line: #e4e3df; --mark: #0ca30c; }
-@media (prefers-color-scheme: dark) { :root { --bg: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --line: #383835; } }
-body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, sans-serif; }
-main { max-width: 640px; margin: 0 auto; }
-h1 { font-size: 20px; margin: 0 0 4px; }
-p { color: var(--ink2); margin: 6px 0; font-size: 14px; }
-button { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--ink); color: var(--bg); margin: 12px 0; }
-button:disabled { opacity: .5; }
-button.away { visibility: hidden; }  /* A video at rest has nothing for the button to do; its room stays, so nothing jumps. */
-.modes { display: flex; gap: 8px; margin-top: 12px; }
-.modes button { margin: 0; padding: 6px 14px; background: none; color: var(--ink); }
-.modes button.on { background: var(--ink); color: var(--bg); }
-.views { display: flex; gap: 12px; align-items: flex-end; margin: 12px 0 0; }
-figure { margin: 0; }
-/* The picture takes the width the mouth frame leaves, so both fit a phone. */
-figure:first-child { flex: 1 1 0; min-width: 0; max-width: 420px; }
-figure:last-child { flex: none; width: 132px; }
-figcaption { color: var(--ink2); font-size: 12px; }
-.stage { position: relative; }
-video { display: block; width: 100%; border-radius: 8px; background: #000; min-height: 120px; }
+:root { --paper: #f6f5f1; --ink: #252620; --muted: #72736a; --line: #ddded5; --accent: #ba4927; --surface: #f0efea; --raised: #fbfaf7; --screen: #171915;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --paper: #181c19; --ink: #e7e9df; --muted: #a1a89a; --line: #363d34; --accent: #e08b65; --surface: #20251f; --raised: #232923; --screen: #0e110e; color-scheme: dark; } }
+:root[data-theme="dark"] { --paper: #181c19; --ink: #e7e9df; --muted: #a1a89a; --line: #363d34; --accent: #e08b65; --surface: #20251f; --raised: #232923; --screen: #0e110e; color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 15.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+button, select, input { font: inherit; color: inherit; -webkit-tap-highlight-color: transparent; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .45; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+a { color: inherit; text-underline-offset: 3px; }
+.page { max-width: 1160px; margin: 0 auto; padding: 0 20px 48px; }
+
+.top { display: flex; align-items: center; gap: 14px; padding: 20px 0 18px; }
+.mark { font-weight: 700; font-size: 17px; letter-spacing: -.02em; text-decoration: none; padding: 4px 2px; }
+.mark span { color: var(--accent); }
+.rule { width: 1px; height: 22px; background: var(--line); }
+h1 { font: 600 27px/1 var(--serif); letter-spacing: -.01em; margin: 0; }
+.tag { color: var(--muted); font-size: 14px; margin: 3px 0 0; }
+.modes { margin-left: auto; display: inline-flex; padding: 3px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
+.modes button { border: 0; background: none; color: var(--muted); padding: 6px 16px; border-radius: 999px; font-weight: 500; font-size: 14.5px; }
+.modes button.on { background: var(--raised); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+
+main { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 24px; align-items: stretch; }
+
+/* The picture and what lies over it. The surround is dark in both palettes, as a player's is. */
+.screen { position: relative; display: grid; place-items: center; overflow: hidden; border-radius: 16px; background: var(--screen); }
+/* The picture and its cover share one place, which is as tall as the taller of them: on a phone the invitation. */
+.stage, .cover { grid-area: 1 / 1; }
+/* As wide as its column, but no taller than most of the window: an upright video is narrower then. --ratio is the
+   picture's width over its height. */
+.stage { position: relative; width: min(100%, calc(66vh * var(--ratio, 1.3333))); aspect-ratio: var(--ratio, 1.3333); }
+video { display: block; width: 100%; height: 100%; }
 #marks { position: absolute; inset: 0; width: 100%; height: 100%; }
 .stage:not(.mirror) #marks { cursor: pointer; }
-/* The bar that moves a video, as wide as the two pictures above it. The video's own controls would lie under the
-   layer the faces are clicked on. */
-#bar { display: flex; gap: 8px; align-items: center; max-width: 564px; margin-top: 4px; }
-#bar[hidden] { display: none; }
-#place { flex: 1 1 0; min-width: 0; height: 32px; margin: 0; accent-color: var(--ink); }
-#when { color: var(--ink2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-#mouth { display: block; width: 132px; height: 132px; border-radius: 8px; background: #000; image-rendering: pixelated; }
 .mirror { transform: scaleX(-1); }  /* The camera is shown as a mirror; the model reads the picture unmirrored. */
-#status { font-weight: 600; color: var(--ink); }
-#said p, #draft { font-size: 20px; line-height: 1.35; margin: 8px 0; }
-#said p { color: var(--ink); }
-#said time { color: var(--ink2); font-size: 14px; margin-right: 8px; font-variant-numeric: tabular-nums; }
-#draft { min-height: 1.35em; color: var(--ink); }
-#loose { color: var(--ink2); }
-#numbers { font-variant-numeric: tabular-nums; }
-#online { display: flex; gap: 8px; }
-#online[hidden] { display: none; }
-#online input { flex: 1 1 0; min-width: 0; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
-#online button { margin: 0; }
+.cover { position: relative; place-self: stretch; display: grid; place-items: center; padding: 28px 24px; text-align: center; color: #f3f2ea; background: var(--screen); }
+.screen[data-state="busy"] .cover { background: rgba(14, 17, 14, .74); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.card { max-width: 400px; display: grid; justify-items: center; gap: 10px; }
+.card svg { width: 44px; height: 44px; opacity: .9; margin-bottom: 4px; }
+.screen[data-mode="camera"] .film, .screen[data-mode="video"] .lens, .screen:not([data-state="welcome"]) .card svg { display: none; }
+#lead { font: 600 23px/1.25 var(--serif); margin: 0; }
+#sub, #fine, #note { margin: 0; color: #b9bbae; font-size: 14.5px; }
+#fine { font-size: 13px; color: #8f9286; }
+#note { font-variant-numeric: tabular-nums; }
+#meter { width: min(300px, 70vw); height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .16); overflow: hidden; margin-top: 4px; }
+#fill { height: 100%; width: 0; border-radius: 3px; background: #f3f2ea; transition: width .2s; }
+.screen[data-drop]::after { content: "Drop the video to read it"; position: absolute; inset: 8px; display: grid; place-items: center; border: 2px dashed #f3f2ea; border-radius: 10px;
+  background: rgba(14, 17, 14, .82); color: #f3f2ea; font: 600 21px var(--serif); }
+#pill { position: absolute; left: 12px; top: 12px; display: flex; align-items: center; gap: 8px; padding: 5px 12px 5px 10px; border-radius: 999px; background: rgba(14, 17, 14, .72);
+  color: #f3f2ea; font-size: 13px; font-weight: 500; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+#pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #8f9286; }
+#pill.live::before { background: #ff8a5c; animation: beat 1.4s ease-in-out infinite; }
+@keyframes beat { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #pill.live::before { animation: none; } #fill { transition: none; } }
+
+/* The bar that moves a video. The video's own controls would lie under the layer the faces are clicked on. */
+#bar { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
+#place { flex: 1 1 0; min-width: 0; height: 28px; margin: 0; accent-color: var(--accent); }
+#when { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.under { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: start; margin-top: 14px; }
+#status { margin: 0; font-weight: 500; }
+#status:empty { display: none; }
+.acts { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
+.primary { padding: 10px 22px; border-radius: 999px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font-weight: 600; }
+.cover .primary { border-color: #f3f2ea; background: #f3f2ea; color: #171915; margin: 8px 0 4px; }
+#go { min-width: 108px; }
+#go.stop { border-color: var(--accent); background: var(--accent); color: #fff; }
+.quiet { padding: 9px 16px; border-radius: 999px; border: 1px solid var(--line); background: none; font-weight: 500; font-size: 14.5px; }
+select.quiet { max-width: 240px; }
+.sees { grid-column: 2; grid-row: 1 / span 2; margin: 0; width: 84px; text-align: center; }
+#mouth { display: block; width: 84px; height: 84px; border-radius: 12px; background: var(--screen); image-rendering: pixelated; }
+.sees figcaption { color: var(--muted); font-size: 11.5px; line-height: 1.25; margin-top: 5px; }
+
+/* The words. The panel is as tall as the picture's side and scrolls inside, so the picture stays in view. */
+.words { display: flex; flex-direction: column; min-height: 320px; max-height: calc(100vh - 110px); border: 1px solid var(--line); border-radius: 16px; background: var(--raised); }
+.head { display: flex; align-items: center; gap: 4px; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--line); }
+h2 { font-size: 13px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0; }
+#about { color: var(--muted); font-size: 13px; margin: 0 auto 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tool { border: 0; background: none; padding: 6px 10px; border-radius: 8px; font-size: 13.5px; font-weight: 500; color: var(--ink); }
+.tool:hover:not(:disabled) { background: var(--surface); }
+#words { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 16px 20px 20px; }
+#said p, #draft { font: 19px/1.5 var(--serif); margin: 0 0 14px; }
+#draft { min-height: 1.5em; margin: 0; }
+#loose { color: var(--muted); }
+.at { border: 0; background: none; padding: 0; margin-right: 10px; color: var(--muted); font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.at:hover { color: var(--accent); text-decoration: underline; }
+#empty { color: var(--muted); margin: 0; }
+
+.notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; margin-top: 40px; padding-top: 28px; border-top: 1px solid var(--line); }
+h3 { font: 600 18px/1.3 var(--serif); margin: 0 0 6px; }
+.notes p, .notes li, .foot { color: var(--muted); font-size: 14.5px; }
+.notes p { margin: 0; }
+.notes ul { margin: 0; padding-left: 18px; }
+.foot { margin-top: 32px; display: grid; gap: 10px; }
+.foot p { margin: 0; }
+summary { cursor: pointer; width: fit-content; }
+details p { margin-top: 8px; font-variant-numeric: tabular-nums; }
+.link { border: 0; background: none; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+
+@media (max-width: 860px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  .words { max-height: 60vh; min-height: 220px; }
+  .notes { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .stage { width: min(100%, calc(56vh * var(--ratio, 1.3333))); }
+}
+@media (max-width: 520px) {
+  .page { padding: 0 14px 36px; }
+  .top { padding: 14px 0 12px; gap: 10px; }
+  .tag, .rule, .mark { display: none; }
+  .screen { border-radius: 14px; }
+  .sees, #mouth { width: 68px; }
+  #mouth { height: 68px; }
+}
 </style>
 </head>
 <body>
-<main>
-  <h1>Lipreader live test</h1>
-  <p>Reads lips with the phone-sized model in this browser, without sound: the camera's picture, the mouth frames and the words stay on this device. It downloads <span id="size">a few hundred</span> MB once and keeps it, so use Wi-Fi. With the camera, press Start and speak: words turn from grey to black as they settle. With a video, a file of any kind or a link, drag the bar under it to any moment and click a face to read it from there: the page knows that face from then on (39 MB more, downloaded with the first video), waits while it is out of the picture and reads on when it is back. Click another face whenever you want that one read. A file this browser cannot play is converted on this device, which can take as long as the video does. A link is fetched by this site's server, which keeps its copy for a day.</p>
-  <div class="modes"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
-  <div class="views">
-    <figure><div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div><figcaption id="about">Camera</figcaption></figure>
-    <figure><canvas id="mouth" width="48" height="48"></canvas><figcaption>What the model reads</figcaption></figure>
-  </div>
-  <div id="bar" hidden><input type="range" id="place" min="0" step="any" value="0" aria-label="Moment in the video"><span id="when"></span></div>
-  <input type="file" id="file" accept="video/*,.mkv,.avi,.mov,.wmv,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.vob,.3gp,.m4v,.mxf,.ogv,.webm" hidden>
-  <button id="go">Turn on the camera and load the model</button>
-  <form id="online" hidden><input id="link" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="Or paste a link to a video" required><button>Open link</button></form>
-  <p id="status"></p>
-  <div id="said"></div>
-  <p id="draft"><span id="firm"></span><span id="loose"></span></p>
-  <p id="numbers"></p>
-</main>
+<div class="page">
+  <header class="top">
+    <a class="mark" href="/" aria-label="Back to the site this page is part of">cf<span>.</span></a>
+    <span class="rule"></span>
+    <div>
+      <h1>Still</h1>
+      <p class="tag">Lip reading, in your browser</p>
+    </div>
+    <div class="modes" role="group" aria-label="What to read"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
+  </header>
+  <main>
+    <section aria-label="Picture">
+      <div class="screen" id="screen" data-state="welcome" data-mode="camera">
+        <div class="stage" id="stage"><video id="picture" playsinline muted></video><canvas id="marks"></canvas></div>
+        <div id="pill" hidden></div>
+        <div class="cover" id="cover">
+          <div class="card">
+            <svg class="lens" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="13" width="27" height="22" rx="5"/><path d="M32 21l11-6v18l-11-6z"/></svg>
+            <svg class="film" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="9" width="36" height="30" rx="5"/><path d="M20 18v12l11-6z"/></svg>
+            <p id="lead"></p>
+            <p id="sub"></p>
+            <div id="meter" hidden><div id="fill"></div></div>
+            <p id="note"></p>
+            <button id="begin" class="primary"></button>
+            <p id="fine"></p>
+          </div>
+        </div>
+      </div>
+      <div id="bar" hidden><input type="range" id="place" min="0" step="any" value="0" aria-label="Moment in the video"><span id="when"></span></div>
+      <div class="under">
+        <p id="status" role="status"></p>
+        <div class="acts">
+          <button id="go" class="primary" title="Space" hidden>Start</button>
+          <button id="another" class="quiet" hidden>Open another video</button>
+          <select id="cameras" class="quiet" aria-label="Camera" hidden></select>
+        </div>
+        <figure class="sees" id="sees" hidden><canvas id="mouth" width="48" height="48"></canvas><figcaption>What the model sees</figcaption></figure>
+      </div>
+      <input type="file" id="file" accept="video/*,.mkv,.avi,.mov,.wmv,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.vob,.3gp,.m4v,.mxf,.ogv,.webm" hidden>
+    </section>
+    <section class="words" aria-label="Transcript">
+      <div class="head">
+        <h2>Transcript</h2>
+        <p id="about"></p>
+        <button id="copy" class="tool" disabled>Copy</button>
+        <button id="save" class="tool" disabled>Save</button>
+        <button id="clear" class="tool" disabled>Clear</button>
+      </div>
+      <div id="words">
+        <p id="empty">The words appear here as they are read. Grey ones may still change.</p>
+        <div id="said" aria-live="polite"></div>
+        <p id="draft"><span id="firm"></span><span id="loose"></span></p>
+      </div>
+    </section>
+  </main>
+  <section class="notes" aria-label="About">
+    <div>
+      <h3>It stays on your device</h3>
+      <p>The model runs in this browser. The camera's picture, your videos and the words are never sent anywhere, and no sound is recorded or used. After the first visit the model is kept here, so it does not download again.</p>
+    </div>
+    <div>
+      <h3>For a good read</h3>
+      <ul>
+        <li>Face the camera, with light on your face.</li>
+        <li>Keep your whole mouth in the picture and speak as you would across a table.</li>
+        <li>In a video, drag the bar to any moment and click a face. The page stays with that person through cuts, and waits while they are out of the picture.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Expect mistakes</h3>
+      <p>Many sounds look alike on the lips, so some words will be wrong. <span id="wrong">On the videos it was tested with, this model got about a third of the words wrong</span>, and a webcam is harder. It reads English only. This is a research prototype.</p>
+    </div>
+  </section>
+  <footer class="foot">
+    <details id="device">
+      <summary>On this device</summary>
+      <p><span id="kept"></span> <button id="forget" class="link" hidden>Remove it</button></p>
+      <p id="works"></p>
+      <p id="numbers"></p>
+    </details>
+    <p>Runs on <a href="https://onnxruntime.ai" rel="noopener">ONNX Runtime</a>, <a href="https://ai.google.dev/edge/mediapipe" rel="noopener">MediaPipe</a>, OpenCV's <a href="https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface" rel="noopener">SFace</a> and, for videos the browser cannot play, <a href="https://github.com/ffmpegwasm/ffmpeg.wasm" rel="noopener">FFmpeg</a> (GPL, source at that link). <a href="https://github.com/CashelF/lipreading" rel="noopener">How it was built</a>.</p>
+  </footer>
+</div>
+<noscript><p style="padding: 20px">This page reads lips with a model that runs in the browser, which needs JavaScript.</p></noscript>
 <script>
 const $ = (id) => document.getElementById(id);
-const [picture, marks, button, draft] = ['picture', 'marks', 'go', 'draft'].map($);
-// Only numbers and the browser's name are sent back, never pictures or words.
-const report = (body) => fetch('result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page: 'live', agent: navigator.userAgent, mode, ...body }) }).catch(() => null);
+const [picture, marks, button, scene, begin] = ['picture', 'marks', 'go', 'screen', 'begin'].map($);
+const base = new URL('.', location.href).href;  // The page's folder: everything it loads lies in it, and it sends nothing.
+const STORE = 'lipreader-speed-test';           // The browser's cache storage the large files are kept in (loader.js).
 const status = (text) => { $('status').textContent = text; };
 const median = (values) => (values.length ? values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)] : 0);
 const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
@@ -79,8 +236,10 @@ const problem = (error) => String(error && error.message ? error.message : error
 const query = new URLSearchParams(location.search);
 const threads = self.crossOriginIsolated ? Math.min(Number(query.get('threads')) || 4, navigator.hardwareConcurrency || 1) : 1;
 const made = fetch('model/export.json', { cache: 'no-store' }).then((response) => response.json());
+const large = fetch('files.json', { cache: 'no-store' }).then((response) => response.json());  // The large files' sizes and parts.
 
 let mode = 'camera';    // Or 'video': a file, and the face a person clicked in it.
+let busy = false;       // Getting ready: asking for the camera, opening a video, loading the model.
 let model = null, loaded = null;  // The worker the model runs in (live.js) and what its loading reported.
 let eyes = null, faceOn = null;   // The worker that finds the face and cuts the mouth out (eyes.js).
 let reading = false;    // Between Start and Stop.
@@ -101,17 +260,50 @@ let faces = [];         // Video: the faces to pick from, in the picture now at 
 let following = null;   // Video: the box the last fix found the face being read in.
 let away = false;       // Video: the face being read is out of the picture.
 let wanted = null;      // Video: a point clicked before the faces of the picture at rest were in, for the face there.
-let tally = null, stoppedAt = 0;
+let tally = null;
 let why = '';           // Video: what ended the last reading, said with the faces to pick from after it.
+let named = '';         // Video: the file's name, for the transcript saved from it.
 
-function failed(text) {
-  reading = false;
-  button.disabled = true;
-  status(`It stopped: ${text}`);
-  report({ error: String(text).slice(0, 300) });
+// What lies over the picture: the invitation to begin ('welcome'), what the page is getting ready ('busy'), what
+// went wrong ('failed'), or nothing. `action` names the button under it, if it has one.
+function cover(state, lead = '', sub = '', action = '') {
+  scene.dataset.state = state || 'on';
+  $('cover').hidden = !state;
+  $('lead').textContent = lead;
+  $('sub').textContent = sub;
+  $('note').textContent = $('fine').textContent = '';
+  $('meter').hidden = true;
+  begin.hidden = !action;
+  begin.textContent = action;
 }
-addEventListener('error', (event) => report({ error: String(event.message).slice(0, 300) }));
-addEventListener('unhandledrejection', (event) => report({ error: problem(event.reason) }));
+
+// A worker says what it is at: { say } or { show }, a line; { doing, share, note }, with how far it is. While the
+// page gets ready that goes over the picture, with a bar; later, when what tells faces apart comes down, under it.
+function told({ say, show, doing, share, note }) {
+  const text = (doing || say || show).replace(/…$/, '');
+  if (!busy) return status(doing && share !== undefined ? `${text}: ${Math.round(share * 100)}%` : `${text}…`);
+  $('lead').textContent = text;
+  $('meter').hidden = share === undefined;
+  $('fill').style.width = `${(share || 0) * 100}%`;
+  $('note').textContent = share === undefined ? '' : note || `${Math.round(share * 100)}%`;
+}
+
+// The small dark label on the picture: what is happening to it now. live: its dot beats.
+function pill(text, live = false) {
+  $('pill').hidden = !text;
+  $('pill').textContent = text;
+  $('pill').className = live ? 'live' : '';
+}
+
+function failed(reason) {
+  const text = reason || 'the browser gave no reason';
+  [reading, busy] = [false, false];
+  pill('');
+  status('');
+  button.hidden = $('another').hidden = $('cameras').hidden = true;
+  cover('failed', 'That did not work', `${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? '' : '.'}`, 'Start over');
+  begin.onclick = () => location.reload();
+}
 
 // A picture for the eyes: the frame now showing, no larger than the app's own camera pictures.
 function snapshot() {
@@ -156,19 +348,18 @@ function shownPicture(now, meta) {
   const taken = snapshot(), id = sent, time = mode === 'video' ? meta.mediaTime * 1000 : now;
   inOrder = inOrder.then(() => taken).then((bitmap) => eyes.postMessage({ picture: bitmap, id, slots: due, time, waiting: unseen }, [bitmap])).catch((error) => failed(problem(error)));
 }
-picture.requestVideoFrameCallback(shownPicture);
 
 // The eyes' answer for one picture: the model's frame, or none while no face is found or the face being read is
 // out of the picture.
 function seen({ data }) {
-  if (data.say || data.show) return status(data.say || data.show);
+  if (data.say || data.show || data.doing) return told(data);
   if (data.failed) return failed(data.failed);
   if (data.faces) return asked && asked(data.faces);
   unseen -= 1;
   if (data.fixMs !== null) {
     // Not once a video's reading has stopped: its picture may have been moved since. Nor a face that is still
     // being looked at: it may be someone else's.
-    if (reading || mode === 'camera') mark(data.found && data.sure ? [data.box] : []);
+    if (reading || mode === 'camera') mark(data.found && data.sure ? [data.box] : [], reading);
     if (data.found) following = data.box;
     if (tally) tally.fixes.push(data.fixMs);
   }
@@ -190,9 +381,11 @@ function seen({ data }) {
   // Away from when the face is not found until a face is known to be theirs again, not while one is looked at.
   if (reading && data.away && !away) {
     [away, following, tally.left] = [true, null, tally.left + 1];
+    pill('Waiting for the face');
     status(`That face is out of the picture since ${clock(data.time / 1000)}. The video plays on, and the reading goes on when the face is back.`);
   } else if (reading && away && data.frame && data.sure) {
     away = false;
+    pill('Reading', true);
     status('Reading the face you picked. Click another face to read that one instead.');
   }
   pump();
@@ -210,14 +403,21 @@ function show(frame) {
   canvas.getContext('2d').putImageData(image, 0, 0);
 }
 
-// Boxes around faces, in the pixels of the pictures the eyes get.
-function mark(boxes) {
+// Boxes around faces, in the pixels of the pictures the eyes get: white around the faces to pick from, orange
+// around the one being read.
+function mark(boxes, read = false) {
   const scale = Math.min(1, 1280 / Math.max(picture.videoWidth, picture.videoHeight));
   [marks.width, marks.height] = [Math.round(picture.videoWidth * scale), Math.round(picture.videoHeight * scale)];
   const context = marks.getContext('2d');
-  context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--mark');
-  context.lineWidth = Math.max(2, marks.width / 200);
-  for (const [left, top, right, bottom] of boxes) context.strokeRect(left, top, right - left, bottom - top);
+  context.lineWidth = Math.max(2, marks.width / 260);
+  context.strokeStyle = read ? '#ff8a5c' : '#ffffff';
+  context.shadowColor = 'rgba(0, 0, 0, .55)';
+  context.shadowBlur = context.lineWidth * 2;
+  for (const [left, top, right, bottom] of boxes) {
+    context.beginPath();
+    context.roundRect(left, top, right - left, bottom - top, (right - left) * 0.14);
+    context.stroke();
+  }
 }
 
 // A frame for the model, on as many places of its 25 a second as its picture fills. Places that went without a
@@ -270,8 +470,15 @@ function resume() {
   }
 }
 
+// The transcript's buttons work once there are words; until then the panel says where they will appear.
+function tidy() {
+  const any = Boolean($('said').children.length || $('firm').textContent || $('loose').textContent);
+  $('empty').hidden = any;
+  $('copy').disabled = $('save').disabled = $('clear').disabled = !any;
+}
+
 function heard({ data }) {
-  if (data.say || data.show) status(data.say || data.show);
+  if (data.say || data.show || data.doing) told(data);
   else if (data.failed) failed(data.failed);
   else if (data.ready) loaded = data.ready;
   else if (data.idle) {
@@ -281,31 +488,34 @@ function heard({ data }) {
   } else {
     // An answer: paragraphs that ended join the list; the one being spoken is the draft, its settled words in
     // ink and the ones a later read may still change in grey.
-    const { read, stopped } = data, stream = streams[0];
+    const { read, stopped } = data, stream = streams[0], words = $('words');
     const seconds = (performance.now() - tally.began) / 1000, behind = Math.max(0, (streams.reduce((sum, one) => sum + one.frames, 0) - read.upto) / 25);
     tally.reads += 1;
-    const numbers = { read_ms: Math.round(read.ms), read_video_s: +(read.frames / 25).toFixed(1), behind_s: +behind.toFixed(1), source_fps: +((tally.last - tally.first) / seconds).toFixed(1),
-      pictures_fps: +(tally.pictures / seconds).toFixed(1), pictures_lost: tally.lost, times_away: tally.left, fixes_fps: +(tally.fixes.length / seconds).toFixed(1), fix_ms: +median(tally.fixes).toFixed(1), cut_ms: +median(tally.cuts).toFixed(1) };
-    $('numbers').textContent = `${numbers.pictures_fps} pictures a second read${tally.lost ? `, ${tally.lost} lost` : ''}; face found in ${numbers.fix_ms.toFixed(0)} ms, mouth cut in ${numbers.cut_ms.toFixed(0)} ms. Last read: ${(read.ms / 1000).toFixed(1)} s for ${numbers.read_video_s} s of video, ${numbers.behind_s} s behind.`;
-    for (const { text, from, to } of read.over) {
-      const said = document.createElement('p');
+    $('numbers').textContent = `Last reading: ${(tally.pictures / seconds).toFixed(1)} pictures a second${tally.lost ? `, ${tally.lost} lost` : ''}; face found in ${median(tally.fixes).toFixed(0)} ms, `
+      + `mouth cut in ${median(tally.cuts).toFixed(0)} ms; the last ${(read.frames / 25).toFixed(1)} s of it read in ${(read.ms / 1000).toFixed(1)} s, ${behind.toFixed(1)} s behind.`;
+    // The newest words stay in view, unless the person has scrolled up to read earlier ones.
+    const atEnd = words.scrollHeight - words.scrollTop - words.clientHeight < 60;
+    for (const { text, from } of read.over) {
+      const said = document.createElement('p'), spoken = document.createElement('span');
       if (mode === 'video') {
-        const time = document.createElement('time');
-        time.textContent = clock(stream.at / 1000 + from / 25);
+        // The moment it was said, which a click goes back to.
+        const at = stream.at / 1000 + from / 25, time = document.createElement('button');
+        time.className = 'at';
+        time.textContent = clock(at);
+        time.title = 'Go to this moment';
+        time.onclick = () => move(at);
         said.append(time);
       }
-      said.append(text);
+      spoken.textContent = text;
+      said.append(spoken);
       $('said').append(said);
-      report({ threads, frame_size: loaded.frame_size, face_on: faceOn, paragraph_s: +((to - from) / 25).toFixed(1), reads: tally.reads, ...numbers });
     }
     $('firm').textContent = read.firm;
     $('loose').textContent = read.firm && read.loose ? ` ${read.loose}` : read.loose;
-    draft.scrollIntoView({ block: 'nearest' });
+    tidy();
+    if (atEnd) words.scrollTop = words.scrollHeight;
     if (stopped) streams.shift();
-    if (stopped && stream.last) {
-      report({ threads, frame_size: loaded.frame_size, face_on: faceOn, stopped_after_s: +seconds.toFixed(1), wait_after_stop_ms: Math.round(performance.now() - stoppedAt), reads: tally.reads, ...numbers });
-      ready();
-    }
+    if (stopped && stream.last) ready();
   }
 }
 
@@ -313,10 +523,13 @@ function start() {
   [reading, pending, slots, held, following, streams, owed, unsure, away] = [true, [], 0, false, null, [], 0, [], false];
   tally = { began: performance.now(), pictures: 0, lost: 0, left: 0, fixes: [], cuts: [], reads: 0, first: 0, last: 0 };
   $('firm').textContent = $('loose').textContent = '';
+  tidy();
   button.textContent = 'Stop';
-  button.className = '';
-  button.disabled = false;
-  $('useCamera').disabled = $('useVideo').disabled = true;
+  button.className = 'primary stop';
+  button.hidden = button.disabled = false;
+  $('another').hidden = true;
+  $('useCamera').disabled = $('useVideo').disabled = $('cameras').disabled = true;
+  pill('Reading', true);
   stayAwake();
   if (mode === 'camera') return status('Reading. Speak; press Stop when done.');
   status('Reading the face you picked. Click another face to read that one instead.');
@@ -325,8 +538,9 @@ function start() {
 
 // reason: for a video, what ended the reading.
 function stop(reason = 'Stopped. ') {
-  [reading, ending, finishing, stoppedAt, why] = [false, true, true, performance.now(), reason];
+  [reading, ending, finishing, why] = [false, true, true, reason];
   button.disabled = true;
+  pill('Finishing');
   status('Finishing…');
   if (mode === 'video') picture.pause();
   pump();
@@ -334,14 +548,20 @@ function stop(reason = 'Stopped. ') {
 
 // Nothing is being read: say what a person does next.
 function ready() {
-  finishing = false;
+  [finishing, busy] = [false, false];
+  cover(null);
+  pill('');
+  $('sees').hidden = false;
+  $('useCamera').disabled = $('useVideo').disabled = $('cameras').disabled = false;
   button.disabled = false;
-  $('useCamera').disabled = $('useVideo').disabled = false;
+  button.className = 'primary';
   if (mode === 'camera') {
     button.textContent = 'Start';
+    button.hidden = false;
     return status(tally ? 'Press Start to read again.' : 'Ready. Press Start and speak.');
   }
-  button.className = 'away';
+  button.hidden = true;
+  $('another').hidden = false;
   findFaces();
 }
 
@@ -360,11 +580,14 @@ async function openModel() {
       if (event.data.ready) resolve();
     };
     model.onerror = (event) => reject(new Error(event.message || 'the model worker stopped'));
-    model.postMessage({ base: location.href.split('?')[0], threads });
+    model.postMessage({ base, threads });
   });
   model.onmessage = heard;
   model.onerror = (event) => failed(event.message || 'the model worker stopped');
-  report({ threads, ...loaded });
+  // Ask the browser not to clear the model away when the device runs short of room.
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => null);
+  $('works').textContent = `The model runs on ${threads} processor thread${threads > 1 ? 's' : ''} and loaded in ${loaded.load_s} s; faces are found on the ${faceOn === 'GPU' ? 'graphics chip' : 'processor'}.`;
+  kept();
 }
 
 // The eyes' worker says when face tracking is ready. One worker serves the camera and every video.
@@ -378,29 +601,49 @@ async function openEyes() {
       resolve();
     };
     opened.onerror = (event) => reject(new Error(event.message || 'the face worker stopped'));
-    opened.postMessage({ folder: new URL('ort/', location.href).href, size });
+    opened.postMessage({ base, size });
   });
   opened.onmessage = seen;
   opened.onerror = (event) => failed(event.message || 'the face worker stopped');
   eyes = opened;
 }
 
+// What the browser says when it gives no camera, in a person's words.
+const NO_CAMERA = { NotAllowedError: 'the camera is blocked for this page. Allow it where the browser shows the camera, beside the address, and start over',
+  NotFoundError: 'no camera was found on this device', NotReadableError: 'the camera could not be read. Another app may be using it' };
+
+// The picture of one camera: the one facing the person, or the one chosen from the list. Shown as a mirror, unless
+// it is a phone's camera facing away.
+async function watch(camera) {
+  if (picture.srcObject) picture.srcObject.getTracks().forEach((track) => track.stop());
+  picture.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false,
+    video: { ...(camera ? { deviceId: { exact: camera } } : { facingMode: 'user' }), width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+  await picture.play();
+  const mirrored = picture.srcObject.getVideoTracks()[0].getSettings().facingMode !== 'environment';
+  $('stage').className = mirrored ? 'stage mirror' : 'stage';
+  $('mouth').className = mirrored ? 'mirror' : '';
+}
+
 async function turnOnCamera() {
-  button.disabled = true;
+  busy = true;
+  cover('busy', 'Asking for the camera');
   try {
     await stayAwake();
-    status('Asking for the camera…');
-    picture.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
-    await picture.play();
-    status('Starting face tracking…');
+    await watch();
+    told({ say: 'Starting face tracking' });
     await openEyes();
     await openModel();
-    button.onclick = () => (reading ? stop() : start());
+    // The cameras to choose from, once the browser may name them; shown when there is more than one.
+    const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((one) => one.kind === 'videoinput');
+    const now = picture.srcObject.getVideoTracks()[0].getSettings().deviceId;
+    $('cameras').replaceChildren(...cameras.map((one, index) => new Option(one.label || `Camera ${index + 1}`, one.deviceId, false, one.deviceId === now)));
+    $('cameras').hidden = cameras.length < 2;
     ready();
   } catch (error) {
-    failed(problem(error));
+    failed(NO_CAMERA[error.name] || problem(error));
   }
 }
+$('cameras').onchange = () => watch($('cameras').value).catch((error) => failed(NO_CAMERA[error.name] || problem(error)));
 
 // Video: the faces in the picture now showing, boxed for a person to click. Looked for whenever the picture comes to
 // rest: a video opened, moved to another moment, or a reading over. The eyes take one question at a time, so a
@@ -458,6 +701,16 @@ function placed() {
   $('when').textContent = `${clock(picture.currentTime)} / ${clock(picture.duration)}`;
 }
 
+// Video: to another moment, by the bar or by the time beside a paragraph. It ends a reading under way: its words
+// so far stay.
+function move(seconds) {
+  if (mode !== 'video' || busy || !picture.videoWidth) return;
+  if (reading) stop('');
+  wanted = null;
+  picture.currentTime = seconds;
+  placed();
+}
+
 // Whether this browser shows the video at `address` and can move through it. Some kinds it cannot read, of some
 // it plays only the sound, and of some (what a browser's own recorder writes) it cannot tell the length.
 function plays(address) {
@@ -475,63 +728,38 @@ function plays(address) {
 function remade(converter, file, how) {
   return new Promise((resolve, reject) => {
     converter.onmessage = ({ data }) => {
-      if (data.say || data.show) status(data.say || data.show);
+      if (data.say || data.show || data.doing) told(data);
       else if (data.failed) reject(Object.assign(new Error(data.failed), { detail: data.detail }));
       else resolve(data.video);
     };
     converter.onerror = (event) => reject(new Error(event.message || 'the converter stopped'));
-    converter.postMessage({ base: location.href.split('?')[0], file, how });
+    converter.postMessage({ base, file, how });
   });
 }
 
-// The server's copy of the video at a link, which a page may not read from another site, in the one form every
-// browser plays. Says how far the work is; the answer is the copy's address here.
-function fetched(from) {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    let read = 0;
-    request.open('POST', 'video');
-    request.setRequestHeader('Content-Type', 'application/json');
-    request.onprogress = () => {
-      const rows = request.responseText.slice(read).split('\n');
-      read = request.responseText.length - rows.pop().length;  // The last piece is a row still arriving.
-      for (const row of rows.map((line) => JSON.parse(line))) {
-        if (row.say) status(row.say);
-        if (row.video) resolve(row.video);
-        // The reason is one of a few fixed phrases; the detail may name the link, so only the person sees it.
-        if (row.failed) reject(Object.assign(new Error(row.failed), { detail: row.detail }));
-      }
-    };
-    request.onload = () => reject(new Error('the server stopped before the video was ready'));
-    request.onerror = () => reject(new Error('the server could not be reached'));
-    request.send(JSON.stringify(from));
-  });
-}
-
-// from: a file, or { link }.
-async function openVideo(from) {
-  const file = from instanceof Blob, began = performance.now();
-  button.disabled = $('useCamera').disabled = $('useVideo').disabled = true;
-  $('online').hidden = true;
+// Video: open a file, which stays on this device.
+async function openVideo(file) {
+  busy = true;
+  cover('busy', 'Opening the video');
+  status('');
+  button.hidden = $('another').hidden = $('bar').hidden = true;
+  $('useCamera').disabled = $('useVideo').disabled = true;
   $('said').replaceChildren();
   $('firm').textContent = $('loose').textContent = '';
-  tally = null;
+  [tally, faces, wanted] = [null, [], null];
+  tidy();
+  mark([]);
+  picture.onerror = null;
   picture.muted = true;  // No sound is played or used.
   try {
-    status('Opening the video…');
-    if (!file) {
-      if (!await plays(await fetched(from))) throw new Error('this browser cannot play the copy');
-      report({ copied: 'link', cause: 'link', megabytes: null, copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
-    } else if (!await plays(URL.createObjectURL(from))) {
-      // What the browser said of the file it would not play: a fixed phrase of its own.
-      const cause = picture.error ? String(picture.error.message || picture.error.code).slice(0, 120) : picture.videoWidth ? 'no length' : 'no picture';
+    if (!await plays(URL.createObjectURL(file))) {
       const converter = new Worker('convert.js');
       let how = 'repackaged';
       try {
         // The quick way first; when it does not apply, or the browser cannot play its result either, the long one.
         for (;;) {
           URL.revokeObjectURL(picture.src);
-          const copy = await remade(converter, from, how);
+          const copy = await remade(converter, file, how);
           if (copy && await plays(URL.createObjectURL(copy))) break;
           if (how === 'converted') throw new Error('this browser cannot play the video even converted');
           how = 'converted';
@@ -539,19 +767,17 @@ async function openVideo(from) {
       } finally {
         converter.terminate();
       }
-      report({ copied: how, cause, megabytes: Math.round(from.size / 1e6), copy_s: +((performance.now() - began) / 1000).toFixed(1), video_s: Math.round(picture.duration) });
     }
   } catch (error) {
     use('video');
-    status(`That video could not be opened: ${error.message}${error.detail ? ` (${error.detail})` : ''}.`);
-    return report({ error: `video: ${error.message}`.slice(0, 300) });
+    return status(`That video could not be opened: ${error.message}${error.detail ? ` (${error.detail})` : ''}.`);
   }
   try {
-    $('about').textContent = !file ? 'Video from a link' : from.name.length > 40 ? `${from.name.slice(0, 37)}…` : from.name;
-    status('Starting face tracking…');
+    named = file.name;
+    $('about').textContent = named;
+    told({ say: 'Starting face tracking' });
     await openEyes();
     await openModel();
-    button.onclick = () => { if (reading) stop(); };
     // Some files load and play, and then the browser cannot decode them from a moment it was moved to.
     picture.onerror = () => failed('this browser cannot decode the video from here');
     $('place').max = picture.duration;
@@ -567,7 +793,7 @@ async function openVideo(from) {
 // Video: a click on a face reads it from this moment on. In the middle of a reading the click ends that reading
 // first, so one on another face moves the reading to it, and one on the face being read, or on no face, stops.
 marks.onclick = (event) => {
-  if (mode !== 'video') return;
+  if (mode !== 'video' || busy) return;
   const point = [event.offsetX / marks.clientWidth * marks.width, event.offsetY / marks.clientHeight * marks.height];
   if (reading) {
     const same = following && point[0] >= following[0] && point[0] <= following[2] && point[1] >= following[1] && point[1] <= following[3];
@@ -578,13 +804,7 @@ marks.onclick = (event) => {
   if (finishing || looking || picture.seeking) wanted = point;
   else pick(point);
 };
-// Dragging the bar moves the video, and ends a reading under way: its words so far stay.
-$('place').oninput = () => {
-  if (reading) stop('');
-  wanted = null;
-  picture.currentTime = $('place').value;
-  placed();
-};
+$('place').oninput = () => move(Number($('place').value));
 picture.ontimeupdate = placed;
 picture.onseeking = () => {
   [faces, why] = [[], ''];  // They were of the picture before.
@@ -592,46 +812,137 @@ picture.onseeking = () => {
 };
 picture.onseeked = findFaces;
 picture.onended = () => { if (reading) stop(''); };
+// The picture's box takes the picture's shape, a phone's upright video too.
+picture.onloadedmetadata = picture.onresize = () => { if (picture.videoWidth) $('stage').style.setProperty('--ratio', picture.videoWidth / picture.videoHeight); };
+picture.requestVideoFrameCallback(shownPicture);
 $('file').onchange = () => { if ($('file').files[0]) openVideo($('file').files[0]); };
-$('online').onsubmit = (event) => {
+$('another').onclick = () => $('file').click();
+button.onclick = () => (reading ? stop() : mode === 'camera' && start());
+// The space bar starts and stops, as the button does, when no other control has the keyboard.
+addEventListener('keydown', (event) => {
+  if (event.code !== 'Space' || event.repeat || button.hidden || button.disabled || /^(BUTTON|INPUT|SELECT|SUMMARY|A)$/.test(document.activeElement.tagName)) return;
   event.preventDefault();
-  const link = $('link').value.trim();
-  openVideo({ link: /^https?:\/\//i.test(link) ? link : `https://${link}` });
+  button.click();
+});
+
+// A video file dropped anywhere on the page is opened, whichever of the two the page was showing.
+const carries = (event) => event.dataTransfer && [...event.dataTransfer.types].includes('Files');
+let over = 0;  // Drags enter and leave every element on their way.
+addEventListener('dragenter', (event) => { if (carries(event) && (over += 1)) scene.dataset.drop = ''; });
+addEventListener('dragleave', (event) => { if (carries(event) && !(over -= 1)) delete scene.dataset.drop; });
+addEventListener('dragover', (event) => { if (carries(event)) event.preventDefault(); });
+addEventListener('drop', (event) => {
+  if (!carries(event)) return;
+  event.preventDefault();
+  over = 0;
+  delete scene.dataset.drop;
+  const file = event.dataTransfer.files[0];
+  if (!file || busy || reading || finishing) return;
+  if (mode !== 'video') use('video');
+  openVideo(file);
+});
+
+// The transcript as text: a line for each paragraph, a video's with the moment it was said, then what is being said.
+function transcript() {
+  const lines = [...$('said').children].map((said) => [...said.children].map((part) => part.textContent).join('  '));
+  const saying = `${$('firm').textContent}${$('loose').textContent}`.trim();
+  return [...lines, ...(saying ? [saying] : [])].join(mode === 'video' ? '\n' : '\n\n');
+}
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(transcript());
+    $('copy').textContent = 'Copied';
+  } catch (error) {
+    $('copy').textContent = 'Not allowed';  // The browser keeps its clipboard from this page.
+  }
+  setTimeout(() => { $('copy').textContent = 'Copy'; }, 1600);
+};
+// A text file written by the browser itself: it goes to this device's downloads and nowhere else.
+$('save').onclick = () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([`${transcript()}\n`], { type: 'text/plain' }));
+  link.download = `${mode === 'video' && named ? named.replace(/\.[^.]+$/, '') : 'lip reading'}.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+$('clear').onclick = () => {
+  $('said').replaceChildren();
+  if (!reading && !finishing) $('firm').textContent = $('loose').textContent = '';
+  tidy();
 };
 
+// What the page keeps on this device: the large files it downloaded, which a person may take away again.
+async function kept() {
+  try {
+    const parts = (await (await caches.open(STORE)).keys()).length, { usage } = await navigator.storage.estimate();
+    $('kept').textContent = parts ? `This page keeps about ${Math.round(usage / 1e6)} MB on this device, the model mostly, so that it need not download it again.`
+      : 'This page keeps nothing on this device.';
+    $('forget').hidden = !parts;
+  } catch (error) {
+    $('kept').textContent = 'This browser gives the page no room to keep the model, so it downloads each time.';
+  }
+}
+$('forget').onclick = async () => {
+  await caches.delete(STORE);
+  kept();
+  welcome();
+};
+
+// What the first use downloads: the large files this way of reading needs that are not on the device yet.
+async function welcome() {
+  const files = await large, needs = Object.keys(files).filter((file) => file.startsWith('model/') || (mode === 'video' && file.includes('face_recognition')));
+  let missing = needs;
+  try {
+    const store = await caches.open(STORE), here = new Set((await store.keys()).map((one) => one.url));
+    missing = needs.filter((file) => !files[file].parts.every((part) => here.has(new URL(part, base).href)));
+  } catch (error) { /* Nothing can be kept, so everything comes down. */ }
+  if (scene.dataset.state !== 'welcome') return;
+  const megabytes = Math.round(missing.reduce((sum, file) => sum + files[file].bytes, 0) / 1e6);
+  $('fine').textContent = megabytes ? `The first time, this downloads ${megabytes} MB and keeps it on this device. Wi-Fi is best.` : 'What it needs is already on this device.';
+}
+
+// Camera or video: everything of the one before is let go of, and the picture's place says how to begin.
 function use(next) {
-  mode = next;
+  mode = scene.dataset.mode = next;
   $('useCamera').className = next === 'camera' ? 'on' : '';
   $('useVideo').className = next === 'video' ? 'on' : '';
   if (picture.srcObject) picture.srcObject.getTracks().forEach((track) => track.stop());
   picture.srcObject = null;
+  picture.onerror = null;
   if (picture.src.startsWith('blob:')) URL.revokeObjectURL(picture.src);
   picture.removeAttribute('src');
   picture.load();
   $('file').value = '';  // So choosing the same file again counts as a choice.
-  $('online').hidden = next === 'camera';
-  $('bar').hidden = true;
-  [faces, wanted, tally] = [[], null, null];
+  [faces, wanted, tally, busy, named] = [[], null, null, false, ''];
   mark([]);
+  pill('');
   $('mouth').getContext('2d').clearRect(0, 0, $('mouth').width, $('mouth').height);
   $('said').replaceChildren();
-  $('firm').textContent = $('loose').textContent = $('numbers').textContent = '';
-  $('stage').className = next === 'camera' ? 'stage mirror' : 'stage';
-  $('mouth').className = next === 'camera' ? 'mirror' : '';
-  $('about').textContent = next === 'camera' ? 'Camera' : 'Video';
-  button.disabled = $('useCamera').disabled = $('useVideo').disabled = false;
-  button.className = '';
-  button.textContent = next === 'camera' ? (model ? 'Turn on the camera' : 'Turn on the camera and load the model') : 'Choose a video file';
-  button.onclick = next === 'camera' ? turnOnCamera : () => $('file').click();
+  $('firm').textContent = $('loose').textContent = $('numbers').textContent = $('about').textContent = '';
+  tidy();
+  $('stage').className = 'stage';
+  $('mouth').className = '';
+  $('bar').hidden = button.hidden = $('another').hidden = $('cameras').hidden = $('sees').hidden = true;
+  $('useCamera').disabled = $('useVideo').disabled = false;
   status('');
+  if (next === 'camera') cover('welcome', 'Read lips with your camera', 'Face the camera and speak, and the words appear as you say them. No sound is used.', 'Turn on the camera');
+  else cover('welcome', 'Read lips in a video', 'Choose a video file, or drop one anywhere on this page, then click the face to read. The video stays on this device.', 'Choose a video');
+  begin.onclick = next === 'camera' ? turnOnCamera : () => $('file').click();
+  begin.disabled = isolating;  // The page is about to load once more (isolate.js).
+  welcome();
 }
 $('useCamera').onclick = () => use('camera');
 $('useVideo').onclick = () => use('video');
+addEventListener('isolated', () => { begin.disabled = false; });
 made.then((exported) => {
-  const megabytes = ['frontend-int8.ort', 'encoder-int8.ort', 'memory.onnx', 'decoder.onnx'].reduce((sum, name) => sum + exported.megabytes[name], 0);
-  $('size').textContent = `about ${Math.round(megabytes)}`;
+  $('wrong').textContent = `On the videos it was tested with, this model got about ${Math.round(exported.wer.int8 * 100)} words in 100 wrong`;
 }).catch(() => null);
+kept();
 use('camera');
+// What the page cannot do without. Browsers from before 2023 lack some of it.
+if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype) || !self.OffscreenCanvas || !self.WebAssembly || !self.createImageBitmap || !CanvasRenderingContext2D.prototype.roundRect) {
+  cover('failed', 'This browser cannot run it', 'The page needs a current browser. It is tested in Chrome.');
+}
 </script>
 </body>
 </html>

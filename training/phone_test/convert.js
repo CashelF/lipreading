@@ -45,7 +45,7 @@ let core = null, about = null, seconds = 0;
 let written = [], complaint = '';  // What ffprobe wrote; ffmpeg's last complaint.
 
 async function open(base, file) {
-  const { bytes } = await download(base, 'ort/ffmpeg-core.wasm', 'the converter');
+  const { bytes } = await download(base, 'ort/ffmpeg-core.wasm', teller('Downloading the converter', (await sizes(base))['ort/ffmpeg-core.wasm'].bytes));
   importScripts(new URL('ort/ffmpeg-core.js', base).href);  // Defines createFFmpegCore.
   core = await createFFmpegCore({ wasmBinary: bytes.buffer });
   core.setLogger(({ type, message }) => {
@@ -68,12 +68,12 @@ async function open(base, file) {
 function make(how) {
   const made = recipe(about, how, '/in/source');
   if (!made) return null;
-  const doing = how === 'repackaged' ? 'Repackaging the video on this device…' : 'Converting the video on this device…';
-  postMessage({ show: doing });
+  const doing = how === 'repackaged' ? 'Repackaging the video on this device' : 'Converting the video on this device';
+  postMessage({ doing });
   let shown = -1;
   core.setProgress(({ time }) => {
     const percent = seconds ? Math.min(99, Math.floor(time / 1e6 / seconds * 100)) : -1;
-    if (percent > shown) postMessage({ show: `${doing} ${shown = percent}%` });
+    if (percent > shown) postMessage({ doing, share: (shown = percent) / 100 });
   });
   complaint = '';
   let code = -1;
@@ -95,7 +95,7 @@ function make(how) {
 }
 
 // From the page: { base, file, how }, the same file each time. Answers { video } (a Blob, or null when that way
-// does not apply) or { failed, detail }, with { say } and { show } lines for the person on the way.
+// does not apply) or { failed, detail }, and on the way { doing, share } for the person: what it is at and how far.
 onmessage = async ({ data }) => {
   try {
     if (!core) await open(data.base, data.file);

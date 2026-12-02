@@ -1,59 +1,83 @@
 import json
-import os
 import re
-import shutil
-import subprocess
 import threading
-import time
 import urllib.error
 import urllib.request
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 
 import pytest
 
+from training.phone_test import build
 from training.phone_test.server import handler
+
+SITE = build.HERE
 
 
 @pytest.fixture
-def served(tmp_path):
+def folders(tmp_path, monkeypatch):
+    """A model folder and a runtime folder with made-up files, the large ones a little over two parts long."""
+    monkeypatch.setattr(build, 'PART', 1000)
     model, runtime = tmp_path / 'model', tmp_path / 'runtime'
-    model.mkdir()
-    runtime.mkdir()
+    for folder, small in ((model, build.MODEL), (runtime, build.RUNTIME)):
+        folder.mkdir()
+        for name in small:
+            (folder / name).write_text(f'// {name}')
+        for number, name in enumerate(build.LARGE['model' if folder == model else 'ort']):
+            (folder / name).write_bytes(bytes((number + index) % 251 for index in range(2100 + number)))
     (model / 'export.json').write_text('{"resolution": 64}')
-    (runtime / 'ort.webgpu.min.js').write_text('// runtime')
+    (runtime / 'portrait.jpg').write_bytes(b'a portrait')
     (tmp_path / 'secret.txt').write_text('not served')
-    server = ThreadingHTTPServer(('127.0.0.1', 0), handler(model, runtime, tmp_path / 'videos'))
+    return model, runtime
+
+
+@pytest.fixture
+def served(folders):
+    model, runtime = folders
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler(model, runtime))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f'http://127.0.0.1:{server.server_port}', model
     server.shutdown()
 
 
-def test_serves_the_page_the_model_and_the_runtime_with_thread_headers(served):
+def test_serves_the_pages_the_model_and_the_runtime(served):
     address, _ = served
     page = urllib.request.urlopen(address + '/?auto')
     assert b'Lipreader speed test' in page.read()
-    assert b'Lipreader live test' in urllib.request.urlopen(address + '/live').read()
+    assert b'<title>Still: lip reading in your browser</title>' in urllib.request.urlopen(address + '/live').read()
     # Each worker, and everything a page or a worker loads from here.
-    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode() for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js', 'person.js')}
+    scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode()
+               for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js', 'person.js', 'isolate.js', 'sw.js')}
     for worker, needs in (('model.js', ['loader.js']), ('live.js', ['loader.js', 'reading.js']), ('eyes.js', ['mouth.js', 'loader.js', 'person.js']), ('convert.js', ['loader.js'])):
         assert re.search(r'importScripts\(([^)]*)\)', scripts[worker]).group(1).replace("'", '').split(', ') == needs
-    for either, needs in (('/', ['mouth.js']), ('/live', [])):
+    for either, needs in (('/', ['isolate.js', 'mouth.js']), ('/live', ['isolate.js'])):
         html = urllib.request.urlopen(address + either).read().decode()
         assert re.findall(r'<script src="([^"]+)">', html) == needs
         assert all(worker in scripts for worker in re.findall(r"new Worker\('([^']+)'\)", html))
-    # Without these two headers a browser gives the page one CPU thread.
-    assert page.headers['Cross-Origin-Opener-Policy'] == 'same-origin'
-    assert page.headers['Cross-Origin-Embedder-Policy'] == 'require-corp'
+    # As a host of plain files serves them: without the two headers that give a page several CPU threads, which
+    # the pages' service worker adds.
+    assert page.headers['Cross-Origin-Opener-Policy'] is None and page.headers['Cross-Origin-Embedder-Policy'] is None
+    assert "'Cross-Origin-Opener-Policy', 'same-origin'" in scripts['sw.js'] and "'Cross-Origin-Embedder-Policy', 'require-corp'" in scripts['sw.js']
+    assert "register('sw.js')" in scripts['isolate.js']
     assert json.load(urllib.request.urlopen(address + '/model/export.json')) == {'resolution': 64}
-    assert urllib.request.urlopen(address + '/ort/ort.webgpu.min.js').read() == b'// runtime'
+    assert urllib.request.urlopen(address + '/ort/portrait.jpg').read() == b'a portrait'
     # Nothing may be kept by the browser's own cache, or a phone can time the model of an earlier export.
-    for path in ('/', '/model/export.json', '/ort/ort.webgpu.min.js'):
+    for path in ('/', '/model/export.json', '/ort/portrait.jpg', '/files.json'):
         assert urllib.request.urlopen(address + path).headers['Cache-Control'] == 'no-store'
 
 
-@pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/live.html', '/model/', '/other/export.json',
-                                  '/video/../secret.txt', '/video/secret.txt', '/video/' + 32 * '0' + '.mp4'])
+def test_serves_the_large_files_in_parts(served, folders):
+    address, _ = served
+    model, runtime = folders
+    files = json.load(urllib.request.urlopen(address + '/files.json'))
+    assert set(files) == {f'model/{name}' for name in build.LARGE['model']} | {f'ort/{name}' for name in build.LARGE['ort']}
+    for file, listed in files.items():
+        whole = ((model if file.startswith('model/') else runtime) / file.split('/')[1]).read_bytes()
+        parts = [urllib.request.urlopen(f'{address}/{part}').read() for part in listed['parts']]
+        assert [len(part) for part in parts] == [1000, 1000, len(whole) - 2000] and b''.join(parts) == whole and listed['bytes'] == len(whole)
+
+
+@pytest.mark.parametrize('path', ['/secret.txt', '/model/../secret.txt', '/model/%2e%2e/secret.txt', '/server.py', '/build.py', '/live.html', '/model/', '/other/export.json',
+                                  '/parts/', '/parts/../secret.txt', '/parts/' + 20 * '0' + '.bin', '/video', '/result'])
 def test_serves_nothing_else(served, path):
     address, _ = served
     with pytest.raises(urllib.error.HTTPError) as error:
@@ -74,106 +98,54 @@ def test_records_each_report_and_rejects_what_is_not_json(served):
     assert len((model / 'phone-results.jsonl').read_text().splitlines()) == 2
 
 
-# A page may not read a video from another site, so /video makes a copy of the video at a link, in the one form
-# every browser plays. A video file is never sent here: the page converts it on the device.
-needs_tools = pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe') and shutil.which('yt-dlp')), reason='needs ffmpeg, ffprobe and yt-dlp')
+def test_takes_nothing_but_the_speed_tests_numbers(served, tmp_path):
+    """A video, or a link to one, has nowhere to go here: the live page reads files on the device."""
+    address, model = served
+    for path in ('/video', '/live', '/files.json'):
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(urllib.request.Request(address + path, data=b'{"link": "https://example.com/a.mp4"}', method='POST'))
+        assert error.value.code == 404
+    assert not (model / 'phone-results.jsonl').exists()
 
 
-@pytest.fixture
-def elsewhere(tmp_path):
-    """Another site: its address, and the folder whose files it serves."""
-    folder = tmp_path / 'elsewhere'
-    folder.mkdir()
-    site = ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(folder)))
-    threading.Thread(target=site.serve_forever, daemon=True).start()
-    yield f'http://127.0.0.1:{site.server_port}', folder
-    site.shutdown()
+def test_the_live_page_sends_nothing_and_loads_nothing_from_elsewhere():
+    """Every file of the site: no request that carries anything, and no address of another site but the links a
+    person may follow from the foot of the page."""
+    for name in set(build.PAGE.values()):
+        text = (SITE / name).read_text()
+        for word in ('POST', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'EventSource'):
+            assert word not in text, (name, word)
+        before = re.findall(r'(.{9})https?://', text)
+        assert all(found.endswith(('<a href="', "xmlns='")) for found in before), (name, before)
 
 
-def ask(address, body, kind='application/json'):
-    """What /video answers: its lines, in order."""
-    answer = urllib.request.urlopen(urllib.request.Request(address + '/video', data=body, headers={'Content-Type': kind}, method='POST'))
-    return [json.loads(line) for line in answer.read().decode().splitlines()]
+def test_builds_the_site_as_plain_files(folders, tmp_path):
+    model, runtime = folders
+    out = tmp_path / 'site'
+    (out / '.git').mkdir(parents=True)  # The folder may be a checkout of the branch a host publishes.
+    files = build.build(model, runtime, out)
+    assert (out / 'index.html').read_bytes() == (SITE / 'live.html').read_bytes()
+    assert {path.name for path in out.iterdir()} == {'.git', '.nojekyll', 'files.json', 'model', 'ort', 'parts', *build.PAGE}
+    assert {path.name for path in (out / 'model').iterdir()} == set(build.MODEL) and {path.name for path in (out / 'ort').iterdir()} == set(build.RUNTIME)
+    assert json.loads((out / 'files.json').read_text()) == files
+    for file, listed in files.items():
+        whole = ((model if file.startswith('model/') else runtime) / file.split('/')[1]).read_bytes()
+        assert b''.join((out / part).read_bytes() for part in listed['parts']) == whole and len(listed['parts']) == 3
+    # A part is named after its contents, so two files that share one share its file.
+    assert {f'parts/{path.name}' for path in (out / 'parts').iterdir()} == {part for listed in files.values() for part in listed['parts']}
+    # Built again after a file changed, the folder holds the new site and nothing of the old one.
+    (model / build.LARGE['model'][0]).write_bytes(b'another export')
+    (out / 'gone.js').write_text('// of an earlier page')
+    again = build.build(model, runtime, out)
+    assert not (out / 'gone.js').exists() and (out / '.git').is_dir()
+    assert [(out / part).read_bytes() for part in again[f"model/{build.LARGE['model'][0]}"]['parts']] == [b'another export']
+    assert {f'parts/{path.name}' for path in (out / 'parts').iterdir()} == {part for listed in again.values() for part in listed['parts']}
 
 
-def link(to):
-    return json.dumps({'link': to}).encode()
-
-
-def facts(path):
-    asked = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_read_frames,sample_aspect_ratio',
-                            '-of', 'json', str(path)], capture_output=True, text=True, check=True)
-    return json.loads(asked.stdout)['streams']
-
-
-@needs_tools
-def test_copies_the_video_at_a_link_and_serves_parts_of_the_copy(served, elsewhere, tmp_path):
-    address, _ = served
-    site, folder = elsewhere
-    # Two seconds of a kind no browser plays: MPEG-4 in AVI, 30 frames a second, an odd width, wide pixels, with sound.
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=101x76:rate=30:duration=2', '-f', 'lavfi', '-i', 'sine=duration=2',
-                    '-vf', 'setsar=2', '-c:v', 'mpeg4', '-c:a', 'mp2', str(folder / 'clip.avi')], check=True)
-    *said, last = ask(address, link(f'{site}/clip.avi'))
-    assert said[0] == {'say': 'Fetching the video…'} and all(set(row) == {'say'} for row in said)
-    assert re.fullmatch(r'video/[0-9a-f]{32}\.mp4', last['video'])
-    # Only the copy is kept: not what was downloaded.
-    assert [path.name for path in (tmp_path / 'videos').iterdir()] == [last['video'].split('/')[1]]
-    whole = urllib.request.urlopen(f'{address}/{last["video"]}').read()
-    (tmp_path / 'copy.mp4').write_bytes(whole)
-    # H.264 pictures and no sound, at the model's 25 frames a second, in square pixels with even sides.
-    assert facts(tmp_path / 'copy.mp4') == [{'codec_type': 'video', 'codec_name': 'h264', 'pix_fmt': 'yuv420p', 'width': 202, 'height': 76,
-                                             'r_frame_rate': '25/1', 'nb_read_frames': '50', 'sample_aspect_ratio': '1:1'}]
-    # A browser moves a video to another moment by asking for a part of the file.
-    part = urllib.request.urlopen(urllib.request.Request(f'{address}/{last["video"]}', headers={'Range': 'bytes=100-299'}))
-    assert part.status == 206 and part.headers['Content-Range'] == f'bytes 100-299/{len(whole)}' and part.read() == whole[100:300]
-    rest = urllib.request.urlopen(urllib.request.Request(f'{address}/{last["video"]}', headers={'Range': f'bytes={len(whole) - 10}-'}))
-    assert rest.read() == whole[-10:]
-    with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(urllib.request.Request(f'{address}/{last["video"]}', headers={'Range': f'bytes={len(whole)}-'}))
-    assert error.value.code == 416
-
-
-@needs_tools
-def test_a_large_video_is_copied_no_larger_than_the_page_works_at(served, elsewhere, tmp_path):
-    address, _ = served
-    site, folder = elsewhere
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1080x1920:rate=25:duration=0.4', '-c:v', 'libx264', '-preset', 'ultrafast', str(folder / 'big.mkv')], check=True)
-    last = ask(address, link(f'{site}/big.mkv'))[-1]
-    (picture,) = facts(tmp_path / 'videos' / last['video'].split('/')[1])
-    assert (picture['width'], picture['height']) == (720, 1280)
-
-
-@pytest.mark.skipif(not shutil.which('yt-dlp'), reason='needs yt-dlp')
-def test_says_when_a_link_leads_to_no_video(served, elsewhere, tmp_path):
-    address, _ = served
-    gone = ask(address, link(f'{elsewhere[0]}/nothing.avi'))[-1]
-    assert gone['failed'] == 'the link could not be fetched' and gone['detail']
-    assert list((tmp_path / 'videos').iterdir()) == []
-
-
-@pytest.mark.parametrize('body', [b'{"link": "file:///etc/passwd"}', b'{"link": "https://example.com/a b"}', b'{"address": "https://example.com/a.mp4"}', b'not json'])
-def test_takes_nothing_but_a_link(served, tmp_path, body):
-    address, _ = served
-    assert ask(address, body)[-1]['failed'] == 'that is not a link'
-    assert list((tmp_path / 'videos').iterdir()) == []
-
-
-def test_takes_no_video_file(served, tmp_path):
-    address, _ = served
-    with pytest.raises(urllib.error.HTTPError) as error:
-        ask(address, bytes(5001), 'application/octet-stream')
-    assert error.value.code == 413
-    assert not (tmp_path / 'videos').exists() or list((tmp_path / 'videos').iterdir()) == []
-
-
-def test_copies_are_kept_for_a_day(served, tmp_path):
-    address, _ = served
-    videos = tmp_path / 'videos'
-    videos.mkdir()
-    old, recent = videos / (32 * 'a' + '.mp4'), videos / (32 * 'b' + '.mp4')
-    for path, hours in ((old, 25), (recent, 23)):
-        path.write_bytes(b'a copy')
-        os.utime(path, (time.time() - hours * 3600,) * 2)
-    ask(address, b'{"link": "not one"}')
-    assert [path.name for path in videos.iterdir()] == [recent.name]
-    assert urllib.request.urlopen(f'{address}/video/{recent.name}').read() == b'a copy'
+def test_does_not_build_over_something_else(folders, tmp_path):
+    model, runtime = folders
+    (tmp_path / 'notes').mkdir()
+    (tmp_path / 'notes' / 'mine.txt').write_text('kept')
+    with pytest.raises(SystemExit):
+        build.build(model, runtime, tmp_path / 'notes')
+    assert (tmp_path / 'notes' / 'mine.txt').read_text() == 'kept'
