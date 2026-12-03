@@ -286,7 +286,7 @@ Without `--password-store=basic` Chrome waits three minutes on this machine befo
 
 ## Live page
 
-`https://<machine's Tailscale name>:8453/live`, from the phone test's server; its name on the page is Still. It reads lips with the exported model from the device's camera or from one face in a video file. The reading is done in the browser, and no sound is used: a video plays muted. Nothing leaves the device: the camera's picture, a video file, the mouth frames, the words and every number stay there, and the page fetches nothing but its own files ([as a public site](#as-a-public-site)).
+`https://<machine's Tailscale name>:8453/live`, from the phone test's server; its name on the page is Lipreader. It reads lips with the exported model from the device's camera or from one face in a video file. The reading is done in the browser, and no sound is used: a video plays muted. Nothing leaves the device: the camera's picture, a video file, the mouth frames, the words and every number stay there, and the page fetches nothing but its own files ([as a public site](#as-a-public-site)).
 
 - **Camera:** one button turns on the camera and loads the model (the same download and output checks as the speed test). Press Start and speak. Words appear in grey and turn black as they settle; a pause ends the paragraph. Stop ends the reading.
 - **Video:** choose a file, or drop one anywhere on the page. A bar under the picture moves the video to any moment, by mouse, finger or arrow keys. Whenever the picture comes to rest (opened, moved, a reading over) the page marks every face in it; click one, and the video plays from there while that person's words are written beside it with the time they were said; a click on a paragraph's time moves the video back to that moment. A click on another face in the middle of a reading moves the reading to that face; a click on the face being read, or beside every face, stops it, as Stop does, and dragging the bar stops it and moves. The words so far always stay. The page knows the picked face from then on: when it leaves the picture, as at every cut to another shot, the video plays on with the reading at rest, and the reading goes on when that face is back, wherever in the picture it then is ([below](#one-person-through-a-whole-video)). The video waits whenever reading falls behind, so no frame is skipped on a slow device. The bar is the page's own because the video element's controls would lie under the layer the faces are clicked on.
@@ -341,7 +341,7 @@ Since 2026-12-02 the page is made to be put on a website as it is. It needs no s
 
 **What comparable pages do.** Pages that run a model in the browser (Whisper with transformers.js, WebLLM) are plain files, fetch the model once and keep it in the browser's cache storage, show how far the download is, and never send what a person gives them. Pages on GitHub Pages that need several threads get them through a service worker (`coi-serviceworker`). The page does the same, with the model beside it instead of on a model host.
 
-- **Nothing leaves the device.** No request carries anything: the page, its workers and its service worker only fetch the site's own files, and `tests/test_phone_test.py` holds every file of the site to that. Until then the page posted read times and the browser's name after each paragraph, and took links, which the server fetched with yt-dlp and converted. A page cannot read a video from another site unless that site allows it, and video sites do not, so every page that takes their links has a server download them; with everything on the device there are no links. The speed test still posts its numbers.
+- **Nothing leaves the device.** No request carries anything: the page, its workers and its service worker only fetch the site's own files, and `tests/test_phone_test.py` holds every file of the site to that. The browser is held to it too: the page carries a Content-Security-Policy that allows nothing but the site's own files, because a host can add to a page on its way out ([published](#published)). Until then the page posted read times and the browser's name after each paragraph, and took links, which the server fetched with yt-dlp and converted. A page cannot read a video from another site unless that site allows it, and video sites do not, so every page that takes their links has a server download them; with everything on the device there are no links. The speed test still posts its numbers.
 - **Plain files.** `build.py` writes the whole site to a folder: `index.html` (the live page), its scripts, the model, and the runtimes. 490 MB.
 
   ```bash
@@ -349,7 +349,7 @@ Since 2026-12-02 the page is made to be put on a website as it is. It needs no s
   ```
 
 - **No file over 100 MB.** GitHub takes none, and the encoder is 344 MB. The six large files (the model's four, face recognition, the video converter) are cut into parts of 48 MB, named after their contents (the first 20 hex digits of their SHA-256), and `files.json` lists each file's size and parts. `loader.js` puts a file together from its parts and keeps each part in the browser's cache storage. So a download that broke off goes on at the part it stopped in, and a new version of the page fetches only the parts that changed. Before, a file was kept under its date and size, which the page asked the server for each time; on a host of plain files every file's date changes with every publication, so each change to the page would have had everyone fetch the model again.
-- **Several threads without the host's headers.** A browser gives a page several CPU threads only when its host sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and a host of plain files sends neither. `sw.js`, a service worker, passes on everything the page fetches with those two headers added; `isolate.js` sets it up on the first visit and loads the page once more to come through it. The phone test's server no longer sends the headers either, so it is this way that is tested. A browser that gives a page no service worker (some private windows) reads on one thread.
+- **Several threads without the host's headers.** A browser gives a page several CPU threads only when its host sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and a host of plain files sends neither. `sw.js`, a service worker, passes on everything the page fetches with those two headers added; `isolate.js` sets it up on the first visit and loads the page once more to come through it. The phone test's server no longer sends the headers either, so it is this way that is tested. The service worker also asks the host for each file anew (`cache: 'no-cache'`), and the host answers "unchanged" when it is: left to itself a browser keeps a script as long as the host allows and would run a changed page with the old ones. A browser that gives a page no service worker (some private windows) reads on one thread.
 - **What a person gets.** The picture's place says how to begin and how much the first use downloads, or that it is on the device already. Getting ready shows a bar with the megabytes. A camera can be chosen when there are several, and the space bar starts and stops. A video file can be dropped anywhere. The transcript has Copy, Save (a text file named after the video, written by the browser) and Clear, and stays at its newest words unless the person scrolled up. "On this device" at the foot says what the page keeps there, removes it on request, and shows the speed of the last reading. What fails is said in a person's words with a way to start over: a blocked camera, a browser too old. The palette is cashel.dev's, light or dark by the choice saved on that site, else by the device, and the layout fits a phone.
 
 **Checked 2026-12-02** in headless Chrome 154 on this desktop, with mouse, touch and key events sent as a person's would be, on a public-domain video (a 1985 presidential radio address from Wikimedia Commons):
@@ -361,9 +361,36 @@ Since 2026-12-02 the page is made to be put on a website as it is. It needs no s
 - **Kinds of file:** H.264 opens at once; H.265, H.265 in HLG and FLV are converted or repackaged on the device; a sound file and a text file are refused with the reason, and the page is ready for another.
 - **A phone-sized screen with touch** (390 wide, dark palette, an upright phone video): nothing is wider than the screen; a tap on the face reads it and a tap on it again stops.
 - **The speed test** runs both turns through the same parts and service worker and posts its numbers. Its first run could not post them: the service worker passed on the server's empty answer (204) with a body, which a browser refuses.
-- **Not checked:** a phone, Safari, Firefox, and the site on GitHub Pages itself.
+- **Not checked:** a phone, Safari and Firefox. (GitHub Pages itself came later the same day: [published](#published).)
 
 **What a public copy has to respect.** onnxruntime-web is MIT, MediaPipe and SFace Apache 2.0, and `@ffmpeg/core` GPL: the page's foot links each, and for ffmpeg the link is to its source. The model was trained on video from YouTube that carries no licence ([Data](#data)) to reproduce FLARE's encoder, so it is a research prototype, and the page says so. GitHub Pages allows a site of 1 GB and about 100 GB of traffic a month, which is some 250 first visits.
+
+#### Published
+
+Since 2026-12-02 the page is public at `https://cashel.dev/lipreader/`, under the name Lipreader. cashel.dev is GitHub Pages behind Cloudflare, and a repository named `X` there is served at `cashel.dev/X/`.
+
+The site has a repository of its own, `CashelF/lipreader`, checked out at `~/projects/lipreader`; GitHub Pages serves its `main` branch as it is. It is not a branch of this repository because the model would make this one some 500 times larger for everyone who clones it, and models and built files stay out of this repository's Git. To publish a change, build into that checkout, commit and push:
+
+```bash
+python3 training/phone_test/build.py --model data/train/exports/flare-18-res48 --runtime data/train/ort-web --out ~/projects/lipreader
+git -C ~/projects/lipreader add -A && git -C ~/projects/lipreader commit -m "<what changed>" && git -C ~/projects/lipreader push
+```
+
+GitHub builds the site in about a minute, and the host may serve the files from before for ten minutes more.
+
+**What the host does that the test server did not.**
+
+- **It adds a script to every page.** Cloudflare puts its visit statistics (`static.cloudflareinsights.com/beacon.min.js`) into each page of cashel.dev on the way out, and the script posts the page's address and load times to `/cdn-cgi/rum`. Chrome's log of the first visit there showed 3 fetches of it and 8 posts, on a page that says it sends nothing. So the page now tells the browser, in a `<meta>` Content-Security-Policy, to load and to ask for nothing that is not the site's own; the browser refuses the script and nothing is posted. The rest of cashel.dev keeps its statistics.
+- **It lets a browser keep a script for four hours** (`max-age=14400`; the page itself ten minutes), where the test server allows no keeping at all. A fix would have reached a returning visitor's page before its scripts. Hence the service worker's asking anew, above.
+- **It compresses what it sends:** a part of 48 MB arrives as about 37 MB.
+
+**Checked there 2026-12-02**, headless Chrome 154 on this desktop, the same public-domain video:
+
+- All 35 files arrive byte for byte as built.
+- A first visit loads twice and then has four threads; the model comes down (391 MB) and passes its output check; a camera reading fills 225 places with 225 pictures and loses none; an AVI is converted on the device and read to its end, 601 pictures on 601 places; a visit after that downloads nothing.
+- A phone-sized screen with touch, dark palette: nothing is wider than the screen; a tap on the face reads it and a tap on it again stops.
+- Chrome's log of every request over such a visit: the 95 that the page, its workers and its service worker made are all `GET` to `cashel.dev`, and the browser reports Cloudflare's script as refused.
+- **Not checked:** a phone, Safari and Firefox.
 
 ### One person through a whole video
 

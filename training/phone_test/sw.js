@@ -6,7 +6,9 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.cache === 'only-if-cached' && request.mode !== 'same-origin') return;  // The browser's developer tools ask this way.
-  event.respondWith(fetch(request).then((response) => {
+  // Each file is asked of the host anew, which answers "unchanged" when it is. Left to itself a browser keeps a
+  // script as long as the host allows (cashel.dev: four hours) and would run a changed page with the old ones.
+  event.respondWith(fetch(request, { cache: 'no-cache' }).then((response) => {
     if (!response.status) return response;  // From another site, and not to be read: none is asked for.
     const headers = new Headers(response.headers);
     headers.set('Cross-Origin-Opener-Policy', 'same-origin');

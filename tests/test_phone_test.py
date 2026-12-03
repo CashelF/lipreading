@@ -43,7 +43,7 @@ def test_serves_the_pages_the_model_and_the_runtime(served):
     address, _ = served
     page = urllib.request.urlopen(address + '/?auto')
     assert b'Lipreader speed test' in page.read()
-    assert b'<title>Still: lip reading in your browser</title>' in urllib.request.urlopen(address + '/live').read()
+    assert b'<title>Lipreader: lip reading in your browser</title>' in urllib.request.urlopen(address + '/live').read()
     # Each worker, and everything a page or a worker loads from here.
     scripts = {name: urllib.request.urlopen(f'{address}/{name}').read().decode()
                for name in ('model.js', 'live.js', 'eyes.js', 'convert.js', 'loader.js', 'reading.js', 'mouth.js', 'person.js', 'isolate.js', 'sw.js')}
@@ -117,6 +117,9 @@ def test_the_live_page_sends_nothing_and_loads_nothing_from_elsewhere():
             assert word not in text, (name, word)
         before = re.findall(r'(.{9})https?://', text)
         assert all(found.endswith(('<a href="', "xmlns='")) for found in before), (name, before)
+    # The browser itself is told to refuse what is not the site's own: a host can add to a page on its way out.
+    policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', (SITE / build.PAGE['index.html']).read_text()).group(1)
+    assert policy.startswith("default-src 'self' blob: data:;") and 'http' not in policy and '*' not in policy
 
 
 def test_builds_the_site_as_plain_files(folders, tmp_path):
