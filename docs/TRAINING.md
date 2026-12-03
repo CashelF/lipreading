@@ -378,6 +378,8 @@ git -C ~/projects/lipreader add -A && git -C ~/projects/lipreader commit -m "<wh
 
 GitHub builds the site in about a minute, and the host may serve the files from before for ten minutes more.
 
+That repository's README is `.github/README.md`: GitHub shows it on the repository's front page, and `build.py`, which replaces everything else in the folder, leaves entries that start with a dot.
+
 **What the host does that the test server did not.**
 
 - **It adds a script to every page.** Cloudflare puts its visit statistics (`static.cloudflareinsights.com/beacon.min.js`) into each page of cashel.dev on the way out, and the script posts the page's address and load times to `/cdn-cgi/rum`. Chrome's log of the first visit there showed 3 fetches of it and 8 posts, on a page that says it sends nothing. So the page now tells the browser, in a `<meta>` Content-Security-Policy, to load and to ask for nothing that is not the site's own; the browser refuses the script and nothing is posted. The rest of cashel.dev keeps its statistics.
