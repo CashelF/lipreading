@@ -3,9 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Still: lip reading in your browser</title>
+<!-- The browser is told to load and to ask for nothing that is not this page's own. A host may add to a page
+     on its way out: cashel.dev adds a script that reports each visit, which this refuses. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; worker-src 'self' blob:">
+<title>Lipreader: lip reading in your browser</title>
 <meta name="description" content="Reads lips from your camera or from a face in a video, without sound. It runs in your browser: the pictures and the words never leave your device.">
-<meta property="og:title" content="Still: lip reading in your browser">
+<meta property="og:title" content="Lipreader: lip reading in your browser">
 <meta property="og:description" content="Reads lips from your camera or from a face in a video, without sound, on your own device.">
 <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#181c19" media="(prefers-color-scheme: dark)">
@@ -144,8 +147,8 @@ details p { margin-top: 8px; font-variant-numeric: tabular-nums; }
     <a class="mark" href="/" aria-label="Back to the site this page is part of">cf<span>.</span></a>
     <span class="rule"></span>
     <div>
-      <h1>Still</h1>
-      <p class="tag">Lip reading, in your browser</p>
+      <h1>Lipreader</h1>
+      <p class="tag">In your browser, without sound</p>
     </div>
     <div class="modes" role="group" aria-label="What to read"><button id="useCamera" class="on">Camera</button><button id="useVideo">Video</button></div>
   </header>
